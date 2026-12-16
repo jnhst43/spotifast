@@ -168,7 +168,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui, seed: &str) {
             show_cover: true,
             show_added: false,
             show_added_by: false,
-            show_plays: false,
+            show_plays: app.plays_in_lists(),
             page: key,
             loading: false,
             error: None,

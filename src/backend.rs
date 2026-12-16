@@ -80,6 +80,11 @@ const STALLED_SESSION_GRACE: Duration = Duration::from_secs(5);
 /// Each followed artist's newest albums and singles the New releases
 /// fallback asks for.
 const NEW_RELEASES_PER_ARTIST: u32 = 10;
+/// How many play count reads run at once (`fetch_play_counts`).
+const PLAY_COUNT_READS: usize = 4;
+/// The turns of the play count reads; one app has one Spotify session.
+static PLAY_COUNT_TURNS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(PLAY_COUNT_READS);
 /// Seconds between background attempts to bring the engine back with the
 /// saved playback grant after a connection failure that was not a rejected
 /// grant (#818). The last delay repeats, so a session lost overnight comes
@@ -944,6 +949,9 @@ pub enum Command {
         uri: String,
         generation: u64,
     },
+    /// Look up critics' and listeners' ratings of the album with this URI
+    /// on Wikidata, Wikipedia and MusicBrainz.
+    AlbumRatings(String),
     /// Read what friends are listening to through the streaming session,
     /// for the app's request generation.
     FriendActivity(u64),
@@ -1173,6 +1181,11 @@ pub enum Event {
         uri: String,
         generation: u64,
         result: Result<session_reads::PageMetadata, String>,
+    },
+    /// The ratings of the album `uri`, or why none could be looked up.
+    AlbumRatings {
+        uri: String,
+        result: Result<crate::ratings::AlbumRatings, String>,
     },
     /// Saved shows that Spotify's metadata marks as audiobooks. librespot
     /// cannot play them, so the Podcasts shelf leaves them out.
@@ -2908,6 +2921,7 @@ impl Worker {
                 }
                 Command::UserNames(ids) => self.fetch_user_names(ids),
                 Command::PlayCounts { uri, generation } => self.fetch_play_counts(uri, generation),
+                Command::AlbumRatings(uri) => self.fetch_album_ratings(uri),
                 Command::FriendActivity(generation) => self.fetch_friend_activity(generation),
                 Command::LoadLikedSongsCache { generation } => {
                     if let Some(account) = self.api.account() {
@@ -4961,28 +4975,30 @@ impl Worker {
         let cache_dir = self.dirs.lyrics_cache_dir();
         let engine = self.engine.clone();
         tokio::spawn(async move {
-            // A local file's own words go first, then Spotify's: they
-            // follow the recording exactly. Everything else, a signed-out
-            // session included, falls back to LRCLIB.
-            let own = match request.local_file {
+            // A local file's own timed words follow the recording exactly,
+            // so nothing else is asked. Its plain words still lose to words
+            // another source times.
+            let own = match request.local_file.clone() {
                 Some(file) => tokio::task::spawn_blocking(move || crate::local_tags::lyrics(&file))
                     .await
                     .ok()
                     .flatten(),
                 None => None,
             };
-            let exact = match own {
-                Some(found) => Some(found),
-                None => spotify_lyrics(engine, &request.uri, &cache_dir).await,
-            };
-            let result = match exact {
-                Some(found) => Ok(Some(found)),
-                None => match http {
-                    Ok(http) => crate::lyrics::fetch(&http, &cache_dir, &request.query)
-                        .await
-                        .map_err(|error| format!("{error:#}")),
-                    Err(error) => Err(error),
-                },
+            let result = match own {
+                Some(own) if own.synced => Ok(Some(own)),
+                own => {
+                    // Better words than the best so far go on screen at
+                    // once, while slower sources may still time every word.
+                    let sooner = |found: &crate::lyrics::Lyrics| {
+                        let _ = events.send(Event::Lyrics {
+                            uri: request.uri.clone(),
+                            result: Ok(Some(found.clone())),
+                        });
+                        waker.wake();
+                    };
+                    best_lyrics(http, engine, &request, &cache_dir, own, sooner).await
+                }
             };
             let _ = events.send(Event::Lyrics {
                 uri: request.uri,
@@ -5057,10 +5073,34 @@ impl Worker {
         });
     }
 
+    /// Look up what critics and listeners made of the album `uri`: open
+    /// sources only, through the app's proxy like every other request.
+    fn fetch_album_ratings(&self, uri: String) {
+        let http = self.http.client();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let result = match (http, uri.strip_prefix("spotify:album:")) {
+                (Ok(http), Some(id)) => crate::ratings::fetch(&http, id)
+                    .await
+                    .map_err(|error| format!("{error:#}")),
+                (Err(error), _) => Err(error),
+                (_, None) => Err(format!("{uri} is not an album")),
+            };
+            if let Err(error) = &result {
+                log::info!("no album ratings for {uri}: {error}");
+            }
+            let _ = events.send(Event::AlbumRatings { uri, result });
+            waker.wake();
+        });
+    }
+
     /// Ask Spotify how often each song of an album or each of an artist's
     /// popular songs was played. It needs the playback session and a
     /// verified Web API grant, as upcoming album pages do; without them the
-    /// lists simply show no counts.
+    /// lists simply show no counts. Song lists ask for every album whose
+    /// rows come on screen, so a fast scroll asks for many: at most
+    /// `PLAY_COUNT_READS` run at once and the rest wait their turn.
     fn fetch_play_counts(&self, uri: String, generation: u64) {
         let events = self.events.clone();
         let waker = self.waker.clone();
@@ -5080,10 +5120,15 @@ impl Worker {
         };
         let mut cancelled = self.session.subscribe();
         tokio::spawn(async move {
-            let read = tokio::time::timeout(
-                Duration::from_secs(15),
-                session_reads::page_metadata(engine.session(), &web, &uri),
-            );
+            // The wait for a turn is not part of the read's own time.
+            let read = async {
+                let _turn = PLAY_COUNT_TURNS.acquire().await;
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    session_reads::page_metadata(engine.session(), &web, &uri),
+                )
+                .await
+            };
             let result = tokio::select! {
                 biased;
                 // A later visit asks again.
@@ -5288,6 +5333,14 @@ fn is_terminal_credential_error(error: Option<&str>) -> bool {
             || lower.contains("rejected the saved sign-in")
             || lower.contains("premium")
     })
+}
+
+/// Whether the Web API refused an artist's popular tracks outright, as it
+/// refuses a personal app since February 2026, rather than failing for
+/// now: then search is asked for the artist's songs instead. A rate
+/// limit, an outage or an expired sign-in would stop search as well.
+fn popular_tracks_refused(error: &ApiError) -> bool {
+    matches!(error.status(), Some(403 | 404))
 }
 
 /// Classify a request by the coverage and playlist permissions its source must provide.
@@ -6126,7 +6179,14 @@ async fn handle(
         },
         ApiRequest::ArtistTopTracks { id, generation } => ApiResponse::ArtistTopTracks {
             generation,
-            result: routed!(artist_top_tracks(&id)),
+            result: match routed!(artist_top_tracks(&id)) {
+                // A personal app is refused popular tracks since February
+                // 2026; search still ranks the artist's songs for it.
+                Err(refused) if popular_tracks_refused(&refused) => {
+                    routed!(artist_songs_by_search(&id))
+                }
+                result => result,
+            },
             id,
         },
         ApiRequest::ArtistAlbums { id, groups, offset } => ApiResponse::ArtistAlbums {
@@ -6492,7 +6552,7 @@ async fn over_session(
                 session_reads::sample(session, id, offset, PLAYLIST_PAGE_SIZE).await,
             )?),
             SessionRead::ArtistTop { id } => SessionAnswer::ArtistTop(settle(
-                session_reads::artist_top_tracks(session, id).await,
+                session_reads::artist_top_tracks(session, web, id).await,
             )?),
             SessionRead::RelatedArtists { id } => SessionAnswer::RelatedArtists(settle(
                 session_reads::related_artists(session, web?, id).await,
@@ -6638,6 +6698,61 @@ fn settle<T>(result: Result<T, session_reads::Failure>) -> Option<ApiResult<T>> 
 /// Spotify's transcription of the track, when the local session can ask for
 /// one. Answers are cached like LRCLIB's, "none" included; `None` falls
 /// back to LRCLIB.
+/// The best lyrics any source has for the request: the AMLL TTML DB's
+/// hand-timed words for the Spotify track, NetEase Cloud Music's, Spotify's
+/// own and LRCLIB's, all asked at once, with `own`, the file's plain words,
+/// beside them. `sooner` sees each better answer that comes while others are
+/// still awaited. LRCLIB failing, the last resort, is what is shown when no
+/// source has the words.
+async fn best_lyrics(
+    http: Result<reqwest::Client, String>,
+    engine: Option<Arc<Engine>>,
+    request: &LyricsRequest,
+    cache_dir: &std::path::Path,
+    own: Option<crate::lyrics::Lyrics>,
+    sooner: impl FnMut(&crate::lyrics::Lyrics) + Send,
+) -> Result<Option<crate::lyrics::Lyrics>, String> {
+    use crate::lyrics::{Candidate, Source};
+    let mut candidates = Vec::with_capacity(5);
+    if let Some(own) = own {
+        candidates.push(Candidate::new(
+            Source::LocalFile,
+            async move { Ok(Some(own)) },
+        ));
+    }
+    candidates.push(Candidate::new(Source::Spotify, async {
+        Ok(spotify_lyrics(engine, &request.uri, cache_dir).await)
+    }));
+    match &http {
+        Ok(http) => {
+            if let Some(id) = request.uri.strip_prefix("spotify:track:") {
+                candidates.push(Candidate::new(
+                    Source::Amll,
+                    crate::lyrics::amll(http, cache_dir, id),
+                ));
+            }
+            candidates.push(Candidate::new(
+                Source::NetEase,
+                crate::lyrics::netease(http, cache_dir, &request.query),
+            ));
+            candidates.push(
+                Candidate::new(
+                    Source::Lrclib,
+                    crate::lyrics::fetch(http, cache_dir, &request.query),
+                )
+                .decisive(),
+            );
+        }
+        Err(error) => {
+            let error = anyhow::anyhow!("{error}");
+            candidates.push(Candidate::new(Source::Lrclib, async move { Err(error) }).decisive());
+        }
+    }
+    crate::lyrics::best_of(candidates, sooner)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
 async fn spotify_lyrics(
     engine: Option<Arc<Engine>>,
     uri: &str,
@@ -9947,6 +10062,24 @@ mod session_tests {
             .is_none(),
             "a transient session error must retain Web API fallback"
         );
+    }
+
+    /// Only an outright refusal of popular tracks sends the artist page to
+    /// search; a passing failure would stop search too.
+    #[test]
+    fn only_a_refusal_of_popular_tracks_asks_search() {
+        let status = |status| ApiError::Status {
+            status,
+            message: "refused".into(),
+        };
+        assert!(popular_tracks_refused(&status(403)));
+        assert!(popular_tracks_refused(&status(404)));
+        assert!(!popular_tracks_refused(&status(500)));
+        assert!(!popular_tracks_refused(&ApiError::RateLimited));
+        assert!(!popular_tracks_refused(&ApiError::Network("down".into())));
+        assert!(!popular_tracks_refused(&ApiError::SignInExpired {
+            api_source: ApiSource::Personal,
+        }));
     }
 
     /// Popular-track responses retain artist identity and the existing fallback/error policy.

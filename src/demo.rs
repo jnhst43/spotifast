@@ -473,6 +473,39 @@ pub fn populate(app: &mut App) {
     app.artist_pages.insert("art0".into(), artist_page);
     app.saved.insert("spotify:artist:art0".into(), true);
 
+    // What critics and listeners made of the first album: Fragments' own
+    // scores, as Wikipedia and MusicBrainz gave them in December 2026.
+    let review = |source: &str, score: &str| crate::ratings::Review {
+        source: source.into(),
+        score: score.into(),
+    };
+    app.album_ratings.insert(
+        album(0).uri,
+        crate::app::RatingsRead::Answered(std::sync::Arc::new(crate::ratings::AlbumRatings {
+            metacritic: Some(76),
+            aggregates: Vec::new(),
+            reviews: vec![
+                review("AllMusic", "3.5/5"),
+                review("Clash", "8/10"),
+                review("Exclaim!", "9/10"),
+                review("The Line of Best Fit", "8/10"),
+                review("Mojo", "8/10"),
+                review("musicOMH", "2.5/5"),
+                review("NME", "4/5"),
+                review("The Observer", "4/5"),
+                review("Pitchfork", "5.4/10"),
+                review("Uncut", "7/10"),
+            ],
+            listeners: Some(crate::ratings::Listeners {
+                average: 3.65,
+                votes: 6,
+            }),
+            aoty: None,
+            rym: None,
+            article: Some("https://en.wikipedia.org/wiki/Fragments_(Bonobo_album)".into()),
+        })),
+    );
+
     // Play counts for the album's songs and the artist's popular ones.
     for (index, track) in tracks.iter().take(12).enumerate() {
         let plays = 1_348_772_019 / (index as u64 * 3 + 1) + index as u64 * 7_919;
@@ -871,16 +904,37 @@ fn sample_lyrics() -> crate::lyrics::Lyrics {
         (118_000, "Still the night is wide and the road is long"),
         (124_500, "And there's nowhere I would rather be"),
     ];
+    // Each word gets an even share of its line's first five seconds, as
+    // word-timed lyrics give them, so the demo shows the line filling.
+    let lines = lines
+        .iter()
+        .map(|(at_ms, text)| {
+            let words: Vec<&str> = text.split(' ').collect();
+            let share = 5_000 / words.len() as u32;
+            let syllables = words
+                .iter()
+                .enumerate()
+                .map(|(index, word)| {
+                    let start_ms = at_ms + share * index as u32;
+                    crate::lyrics::Syllable {
+                        start_ms,
+                        end_ms: start_ms + share,
+                        text: if index + 1 < words.len() {
+                            format!("{word} ")
+                        } else {
+                            (*word).to_string()
+                        },
+                    }
+                })
+                .collect();
+            crate::lyrics::Line::sung(Some(*at_ms), None, syllables, Vec::new(), false)
+                .expect("every sample line has words")
+        })
+        .collect();
     crate::lyrics::Lyrics {
-        lines: lines
-            .iter()
-            .map(|(at_ms, text)| crate::lyrics::Line {
-                at_ms: Some(*at_ms),
-                text: (*text).to_string(),
-            })
-            .collect(),
-        synced: true,
-        instrumental: false,
+        source: None,
+        ..crate::lyrics::Lyrics::timed(lines, crate::lyrics::Source::LocalFile)
+            .expect("the sample has lines")
     }
 }
 
@@ -2013,6 +2067,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                     let marks = ["🌃", "🪟", "📻", "🛣️", "⛽", "🗺️", "🌌", "🥰"];
                     for (line, mark) in lyrics.lines.iter_mut().zip(marks.iter().cycle()) {
                         line.text = format!("{} {mark}", line.text);
+                        // Sung with the line's last word.
+                        if let Some(last) = line.syllables.last_mut() {
+                            last.text = format!("{} {mark}", last.text);
+                        }
                     }
                 }
             }
@@ -3994,6 +4052,50 @@ mod tests {
         }
     }
 
+    /// While Soloist plays without Spotifast's own Spotify connection, a
+    /// list of songs says that their play counts need it: the note's button
+    /// asks for the approval, and a closed note stays closed.
+    #[test]
+    fn soloist_lists_offer_the_approval_that_play_counts_need() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+
+        for authorize in [false, true] {
+            let (ctx, mut app) = accessible_app(&format!("plays-note-{authorize}"));
+            app.settings.soloist_enabled = true;
+            app.soloist_status = crate::soloist::Status::Ready {
+                name: "Spotifast Soloist (12345678)".into(),
+                version: "1.3.10".into(),
+                expires: crate::soloist::install::now() + 75 * crate::soloist::install::DAY,
+            };
+            app.soloist_device_id = Some("demo-soloist".into());
+            app.local_ready = false;
+            app.local_playback = crate::backend::LocalPlayback::Unavailable;
+            app.network_reachable = true;
+            app.open(Page::LikedSongs);
+            assert!(!app.soloist_waiting());
+            accessible_frame(&ctx, &mut app, vec![]);
+            let tree = accessible_frame(&ctx, &mut app, vec![]);
+            let label = if authorize {
+                "Authorize"
+            } else {
+                "Close banner"
+            };
+            let button = accessible_node(&tree, label, Role::Button);
+            accessible_frame(
+                &ctx,
+                &mut app,
+                vec![accessible_action(button, AccessibleAction::Click, None)],
+            );
+            assert_eq!(app.settings.plays_note_closed, !authorize);
+            assert_eq!(app.settings.playback_authorized, authorize);
+            // Elsewhere, closed, or once the connection is up, it is not due.
+            assert!(!app.plays_note_due(&Page::Home));
+            app.local_ready = true;
+            assert!(!app.plays_note_due(&Page::LikedSongs));
+            app.backend.shutdown();
+        }
+    }
+
     #[test]
     fn audio_key_banner_opens_the_device_picker_or_closes() {
         use egui::accesskit::{Action as AccessibleAction, Role};
@@ -4630,6 +4732,128 @@ mod tests {
         assert_eq!(count("Skins folder"), 1);
         assert_eq!(count("Open folder"), 1);
         let _ = std::fs::remove_dir_all(folder.parent().unwrap().parent().unwrap());
+    }
+
+    /// An album page shows what critics and listeners made of the album
+    /// under its header. Where Wikidata knows no page for it, its buttons
+    /// search Album of the Year and Rate Your Music for the album; a page
+    /// that was found opens itself.
+    #[test]
+    fn album_pages_show_ratings_and_open_rating_sites() {
+        let (ctx, mut app) = accessible_app("album-ratings");
+        let page = |app: &mut App, ui: &mut egui::Ui| crate::ui::collection::album(app, ui, "alb0");
+        view_frame(&ctx, &mut app, vec![], page);
+        let texts = view_frame(&ctx, &mut app, vec![], page);
+        let shows = |text: &str| texts.iter().any(|(shown, _)| shown.contains(text));
+        assert!(shows("76"), "{texts:?}");
+        assert!(shows("Metacritic"));
+        assert!(shows("★ 3.7"));
+        assert!(shows("MusicBrainz · 6 ratings"));
+        assert!(shows("Pitchfork 5.4/10"));
+        let click = |texts: &[(String, egui::Rect)], label: &str| {
+            let at = texts
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("{label} among {texts:?}"));
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        app.actions.clear();
+        view_frame(&ctx, &mut app, click(&texts, "Album of the Year"), page);
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::OpenUrl(url)
+                    if url == "https://www.albumoftheyear.org/search/?q=Bonobo%20Fragments"
+            )),
+            "{:?}",
+            app.actions
+        );
+        // A page Wikidata knows opens itself.
+        let known = crate::ratings::AlbumRatings {
+            rym: Some("https://rateyourmusic.com/release/album/bonobo/fragments/".into()),
+            ..crate::ratings::AlbumRatings::default()
+        };
+        app.album_ratings.insert(
+            "spotify:album:alb0".into(),
+            crate::app::RatingsRead::Answered(std::sync::Arc::new(known)),
+        );
+        let texts = view_frame(&ctx, &mut app, vec![], page);
+        assert!(!texts.iter().any(|(text, _)| text == "Metacritic"));
+        app.actions.clear();
+        view_frame(&ctx, &mut app, click(&texts, "Rate Your Music"), page);
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::OpenUrl(url)
+                    if url == "https://rateyourmusic.com/release/album/bonobo/fragments/"
+            )),
+            "{:?}",
+            app.actions
+        );
+        app.backend.shutdown();
+    }
+
+    /// An album is looked up once while the look stands or has answered,
+    /// and again on a visit a minute after a look that failed. A page whose
+    /// album is no Spotify album, or a computer that is offline, asks
+    /// nothing.
+    #[test]
+    fn album_ratings_are_looked_up_once_and_after_a_failure() {
+        let (_ctx, mut app) = accessible_app("album-ratings-reads");
+        app.network_reachable = true;
+        let uri = "spotify:album:6akEvsycLGftJxYudPjmqK";
+        app.request_album_ratings(uri);
+        assert_eq!(
+            app.album_ratings.get(uri),
+            Some(&crate::app::RatingsRead::Asked)
+        );
+        app.request_album_ratings(uri);
+        assert_eq!(
+            app.album_ratings.get(uri),
+            Some(&crate::app::RatingsRead::Asked)
+        );
+        let failed = std::time::Instant::now();
+        app.album_ratings
+            .insert(uri.into(), crate::app::RatingsRead::Failed(failed));
+        app.request_album_ratings(uri);
+        assert_eq!(
+            app.album_ratings.get(uri),
+            Some(&crate::app::RatingsRead::Failed(failed)),
+            "not again so soon"
+        );
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(61);
+        app.album_ratings
+            .insert(uri.into(), crate::app::RatingsRead::Failed(long_ago));
+        app.request_album_ratings(uri);
+        assert_eq!(
+            app.album_ratings.get(uri),
+            Some(&crate::app::RatingsRead::Asked)
+        );
+        app.request_album_ratings("spotify:local:album");
+        assert_eq!(app.album_ratings.get("spotify:local:album"), None);
+        app.network_reachable = false;
+        app.request_album_ratings("spotify:album:2noRn2Aes5aoNVsU6iWThc");
+        assert_eq!(
+            app.album_ratings
+                .get("spotify:album:2noRn2Aes5aoNVsU6iWThc"),
+            None
+        );
+        app.backend.shutdown();
     }
 
     /// The About card ends with the author's credit, and the name opens
@@ -8400,6 +8624,7 @@ mod tests {
             view,
         );
         let text = view_frame(&ctx, &mut app, vec![], view);
+        without_play_count_requests(&mut app);
         assert!(app.actions.is_empty());
         assert!(!text.iter().any(|(text, _)| text == "Copy link"));
         view_frame(
@@ -8408,10 +8633,60 @@ mod tests {
             pointer_click(pos, egui::PointerButton::Primary),
             view,
         );
+        without_play_count_requests(&mut app);
         assert!(matches!(
             app.actions.as_slice(),
             [Action::Open(Page::LikedSongs)]
         ));
+        app.backend.shutdown();
+    }
+
+    /// Drawing a song list asks for the play counts of the albums whose
+    /// rows are on screen, apart from anything a gesture does.
+    fn without_play_count_requests(app: &mut App) {
+        app.actions
+            .retain(|action| !matches!(action, Action::RequestPlayCounts(_)));
+    }
+
+    /// Song lists ask for the play counts of the albums on screen once,
+    /// and only while the playback session can read them.
+    #[test]
+    fn song_lists_ask_for_the_play_counts_of_the_albums_on_screen() {
+        let (ctx, mut app) = accessible_app("list-play-counts");
+        let view = crate::ui::collection::liked;
+        let asked = |app: &App| -> Vec<String> {
+            app.actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::RequestPlayCounts(uri) => Some(uri.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        app.local_ready = false;
+        view_frame(&ctx, &mut app, vec![], view);
+        view_frame(&ctx, &mut app, vec![], view);
+        assert!(asked(&app).is_empty(), "no playback session, no counts");
+
+        app.local_ready = true;
+        app.actions.clear();
+        view_frame(&ctx, &mut app, vec![], view);
+        view_frame(&ctx, &mut app, vec![], view);
+        let first = asked(&app);
+        assert!(
+            first.iter().all(|uri| uri.starts_with("spotify:album:")),
+            "{first:?}"
+        );
+        let on_screen: std::collections::BTreeSet<_> = first.iter().cloned().collect();
+        assert!(!on_screen.is_empty(), "the rows on screen ask");
+        for action in std::mem::take(&mut app.actions) {
+            app.apply(action, &ctx);
+        }
+        view_frame(&ctx, &mut app, vec![], view);
+        assert!(
+            asked(&app).is_empty(),
+            "an album asked for is not asked again while its answer is on its way"
+        );
         app.backend.shutdown();
     }
 
@@ -9560,8 +9835,9 @@ mod tests {
         app.lyrics_fullscreen = Some(false);
         app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
         app.lyrics_following = false;
-        // Light differs from the dark palette this view is always drawn in.
-        let accent = crate::theme::Palette::light().accent;
+        // The view is always dark, whatever the theme: its sung words are
+        // the dark palette's white, as Spicy Lyrics draws them.
+        let white = crate::theme::Palette::dark().text;
         ctx.set_theme(egui::Theme::Light);
         let mut sizes = Vec::new();
         let mut sung = None;
@@ -9589,7 +9865,12 @@ mod tests {
                                 && text.galley.job.text
                                     == "Streetlights blinking down the river road"
                             {
-                                sung = text.galley.job.sections.first().map(|s| s.format.color);
+                                // Words timed one by one are painted over in
+                                // white as they are sung, the part sung
+                                // first.
+                                sung = text.override_text_color.or_else(|| {
+                                    text.galley.job.sections.first().map(|s| s.format.color)
+                                });
                                 Some(text.galley.rows.len())
                             } else {
                                 None
@@ -9602,7 +9883,7 @@ mod tests {
         }
         app.backend.shutdown();
         assert_eq!(sizes[0], sizes[1], "highlighting must not rewrap a line");
-        assert_eq!(sung, Some(accent), "the sung line takes the theme's accent");
+        assert_eq!(sung, Some(white), "the sung line turns white");
     }
 
     #[test]
@@ -12865,6 +13146,7 @@ mod tests {
                     }],
                     None,
                 );
+                without_play_count_requests(&mut app);
                 assert!(
                     matches!(app.actions.as_slice(), [Action::MoveInPlaylist { playlist_id, from: actual_from, to }] if playlist_id == "pl1" && *actual_from == from as u32 && *to == if upwards { 0 } else { count as u32 })
                 );
@@ -13823,6 +14105,7 @@ mod tests {
             pointer_click(radio, egui::PointerButton::Primary),
             view,
         );
+        without_play_count_requests(&mut app);
         let actions = std::mem::take(&mut app.actions);
         assert!(
             matches!(actions.as_slice(), [Action::OpenSongRadio { uri, .. }] if uri == &seed),

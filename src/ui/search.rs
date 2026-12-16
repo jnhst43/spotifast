@@ -473,7 +473,7 @@ fn songs(app: &mut App, ui: &mut egui::Ui, results: &SearchResults, limit: usize
                 added_at: None,
                 added_by: None,
                 show_added_by: false,
-                show_plays: false,
+                show_plays: app.plays_in_lists(),
                 compact: limit != usize::MAX,
                 thin: false,
                 shift: 0.0,

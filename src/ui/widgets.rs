@@ -1514,8 +1514,10 @@ pub struct TrackRow<'a> {
     /// Who put the song here, on playlists made together.
     pub added_by: Option<&'a str>,
     pub show_added_by: bool,
-    /// Spotify's play count for the song, on album pages and an artist's
-    /// popular songs once the counts arrived.
+    /// Spotify's play count for the song: on album pages and an artist's
+    /// popular songs once the counts arrived, and in the other song lists
+    /// while the playback session can read them. A list too narrow for the
+    /// column leaves it out (`plays_fit`).
     pub show_plays: bool,
     pub compact: bool,
     /// One line for the name and the artists in a shorter row without the
@@ -1755,6 +1757,9 @@ fn track_row_contents(
     if !ui.is_rect_visible(rect) && !response.has_focus() && !response.clicked() {
         ui.skip_ahead_auto_ids(slots);
         return (response, None);
+    }
+    if cols.plays > 0.0 {
+        request_album_plays(app, row.item);
     }
     // Start a sidebar drag only after egui's drag threshold.
     start_row_drag(ui, app, &row, &response);
@@ -2361,6 +2366,27 @@ pub(crate) fn added_cell(ui: &Ui, app: &App, row: &TrackRow<'_>, cell: Rect) {
                 .request_repaint_after(std::time::Duration::from_secs(1));
         }
     }
+}
+
+/// Asks once for the play counts of the album the song in `item` is on, so a
+/// list showing plays fills its count in as the row comes on screen. Spotify
+/// counts plays album by album; one answer serves every song of that album.
+pub(crate) fn request_album_plays(app: &mut App, item: &PlayableItem) {
+    let PlayableItem::Track(track) = item else {
+        return;
+    };
+    let Some(album) = track
+        .album
+        .as_ref()
+        .filter(|album| album.uri.starts_with("spotify:album:"))
+    else {
+        return;
+    };
+    if app.play_counts.contains_key(&track.uri) || !app.play_counts_due(&album.uri) {
+        return;
+    }
+    app.actions
+        .push(Action::RequestPlayCounts(album.uri.clone()));
 }
 
 /// The play-count cell.

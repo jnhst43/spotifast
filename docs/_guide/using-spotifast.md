@@ -790,16 +790,33 @@ computer to be set up; the page can then play on any device.
 ## Play counts
 
 Album pages have a **Plays** column, and an artist's popular songs show
-how often each was played, as Spotify counts them. The counts come from
-Spotify's playback service, so they need playback on this computer to be
-set up. Without it, or when Spotify does not answer, the lists leave the
-counts out. The column needs a window wide enough for it. Click the
-**Plays** heading to sort the album's songs from most to least played, again
-for least to most, and a third time to return to album order. Songs without a
-count sort last.
+how often each was played, as Spotify counts them. Playlists, Liked Songs,
+Your top songs, search results, the queue, radios, new releases and Home's
+song lists show the column too, and fill in each song's count as its row comes
+on screen. Full screen lyrics show the playing song's count under its title.
+The counts come from Spotify's playback service, so they need playback on
+this computer to be set up. Without it, or when Spotify does not answer, the
+lists leave the counts out. With [Soloist](/soloist/) as the player, that
+service needs its own approval: a note above the song lists offers it with
+an **Authorize** button. The column needs a window wide enough for it.
+Click the **Plays** heading to sort the songs from most to least played, again
+for least to most, and a third time to return to their own order. Songs
+without a count sort last.
 
 The same answer gives an artist's monthly listeners, which the top of the
 artist page then shows first.
+
+## Album ratings
+
+Under an album's title, Spotifast shows what critics and listeners made of
+it: Metacritic's average, coloured as Metacritic colours it, other averages
+such as AnyDecentMusic?'s, and the average of MusicBrainz listeners, out of
+5. A line below names single critics' scores; hover over it to see them all,
+or click it to read the album's Wikipedia article, where they come from.
+The **Album of the Year** and **Rate Your Music** buttons open the album
+there in your browser, or a search for it when its page is not known. Those
+two sites let no app read their scores, so the app never contacts them.
+[How it connects](/how-it-connects/#album-ratings) lists what is asked.
 
 ## Discography
 
@@ -846,8 +863,22 @@ use your own Client ID, authorize it again in Settings as well.
 
 Choose the microphone button in the player bar, or press **L**, to open lyrics.
 A local file from a playlist shows the words in a `.lrc` file of the same name
-beside it, or in its own tags, and the cover in its tags; otherwise lyrics come
-from LRCLIB by its artist, title, album and length.
+beside it, or in its own tags, and the cover in its tags. Unless those words
+are timed, Spotifast asks Spotify, the
+[AMLL TTML database](https://github.com/amll-dev/amll-ttml-db), NetEase Cloud
+Music and LRCLIB at the same time and shows the best answer: words timed one
+by one first, then lines timed one by one, then plain text. Timed lines show
+as soon as they arrive while a source that times each word may still answer.
+Under the last line, Spotifast names where the lyrics came from and, for the
+AMLL database, who timed them.
+
+Lyrics timed word by word fill in as each word is sung, like karaoke. Backing
+vocals sit smaller under their line, and a second singer's lines keep to the
+right. A `.lrc` file with a time before each word is shown the same way.
+In full screen, as in Spicy Lyrics, the line being sung turns white with a
+soft glow, over the album art blurred several times and slowly turning, its
+colours drifting into one another. With reduced motion turned on in the
+system, or while the music is paused, the art holds still.
 Synced lyrics follow the playing line automatically. Scroll to pause following,
 choose **Follow** to resume it, or choose a line to jump to that part of the song.
 Scrolling to the end of synced lyrics removes the empty room once the lines

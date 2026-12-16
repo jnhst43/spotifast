@@ -55,13 +55,43 @@ Spotifast connects only to the services below.
   service, which answers with the account's feed of new releases; when it
   cannot, the Web API is asked for the followed artists and their latest
   albums. The shelf is saved in the same Home cache.
-- **LRCLIB.** When the lyrics panel is open and neither Spotify nor, for a
-  local file, the file itself has lyrics for the song, Spotifast sends its
-  artist, title, album and length to [lrclib.net](https://lrclib.net).
-  Nothing identifying you is included. Short overloads are retried within a
-  20-second lookup budget, respecting `Retry-After`; search can recover when
-  the exact lookup is temporarily unavailable. A failed lookup can use older
-  cached lyrics, but never caches an outage as a missing transcription.
+- **Lyrics services.** When the lyrics panel is open, unless the song is a
+  local file with timed lyrics of its own, Spotifast asks these three
+  services at the same time as Spotify and shows the best answer. Nothing
+  identifying you is included. Lyrics found are cached for a month and
+  "no lyrics" for a week, so a song is not asked about again in that time.
+  - **LRCLIB** receives the song's artist, title, album and length at
+    [lrclib.net](https://lrclib.net). Short overloads are retried within a
+    20-second lookup budget, respecting `Retry-After`; search can recover
+    when the exact lookup is temporarily unavailable. A failed lookup can use
+    older cached lyrics, but never caches an outage as a missing
+    transcription.
+  - **The AMLL TTML database**, a community collection of lyrics timed word
+    by word, receives the song's Spotify ID as a request for one file from
+    raw.githubusercontent.com, where GitHub keeps
+    [the database](https://github.com/amll-dev/amll-ttml-db).
+  - **NetEase Cloud Music** receives the song's title and artist at
+    interface.music.163.com, a service run from China, to find the song and
+    its lyrics. When it finds the song, the AMLL TTML database is also asked
+    for that song's NetEase ID.
+- **Album ratings.** When an album's page opens, Spotifast looks up once
+  what critics and listeners made of the album, and again only after a
+  failed look. Nothing identifying you is included.
+  - **Wikidata** receives the album's Spotify ID at query.wikidata.org and
+    answers with its English Wikipedia article and its pages on Album of
+    the Year and Rate Your Music. An album it does not know by its Spotify
+    ID is asked for again by its MusicBrainz ID.
+  - **MusicBrainz** receives the album's Spotify link, or its MusicBrainz ID
+    when Wikidata knows it, at musicbrainz.org, and answers with the
+    average of its listeners' ratings. Requests leave a second apart, as
+    MusicBrainz asks.
+  - **Wikipedia** receives the article's title at en.wikipedia.org and
+    answers with the article, whose ratings table holds Metacritic's
+    average and single critics' scores.
+
+  Album of the Year and Rate Your Music are never contacted by the app:
+  their buttons open the album's page there, or a search for it, in your
+  browser.
 - **GitHub.** Once a day, Spotifast asks GitHub for the latest release. You
   can turn automatic checks off in Settings. Downloading an update, and the
   first opening of MilkDrop, also fetch files from GitHub. No Spotify data is

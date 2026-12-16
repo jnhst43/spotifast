@@ -608,7 +608,7 @@ matches: only light palettes for light mode and only dark ones for dark
 mode, because the base also decides whether the standard controls are drawn
 light or dark, and they follow the system. Spotifast then shows one or the
 other as your system switches between light and dark, while it stays open
-and without interrupting playback. Your choices are kept when you pick a
+(minimized or in the tray too) and without interrupting playback. Your choices are kept when you pick a
 single theme and come back when you choose Follow system again. On an
 Omarchy desktop, Follow system uses the Omarchy palette instead, which
 already follows your desktop theme, so the two pickers are not shown.

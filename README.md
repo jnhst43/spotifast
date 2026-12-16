@@ -64,16 +64,16 @@ steps, and ends with choosing the named device in Spotify, with the built-in
 player available as a quiet alternative below the card. If Soloist stops later,
 a banner over the app says so while Spotifast restarts it, and offers **Try
 again** if that does not work. **Settings → Spotify Soloist → Spotify access**
-connects the separate Spotify session for Made for you, listening activity and
-Spotify lyrics without changing players.
+connects the separate Spotify session for Made for you, listening activity,
+Spotify lyrics and play counts without changing players.
 
 ## Your music, on your desktop
 
 | Feature | What you can do |
 |---|---|
-| **Library and search** | Browse playlists, Liked Songs, albums, artists, and podcasts. Discover upcoming albums on artist pages and open their countdown to pre-save. Search the catalogue and edit playlists you own. Copy a song's link, title, or artists from its menu. |
+| **Library and search** | Browse playlists, Liked Songs, albums, artists, and podcasts. Discover upcoming albums on artist pages and open their countdown to pre-save. Search the catalogue and edit playlists you own. Copy a song's link, title, or artists from its menu. See how often each song was played in any song list wide enough for it. Album pages show Metacritic's average, single critics' scores and MusicBrainz listeners' rating, and open the album on Album of the Year and Rate Your Music. |
 | **Local files** | Play the local files your playlists list from a folder you choose in Settings, at any sample rate. Names show spaces and accents correctly, including in cached playlists. |
-| **Lyrics** | Spotify lyrics when the playback session is signed in, with LRCLIB as fallback. Temporary LRCLIB overloads retry and try search; older cached lyrics remain available during outages. |
+| **Lyrics** | Karaoke lyrics that fill in word by word, with backing vocals and duets, wherever they exist. In full screen the sung line glows white over the album art, blurred and slowly turning. Spotify, the AMLL TTML database, NetEase Cloud Music and LRCLIB are asked at once, and the best answer wins: words timed one by one, then timed lines, then plain text. Temporary LRCLIB overloads retry and try search; older cached lyrics remain available during outages. |
 | **Spotify Connect** | Play on this computer or control playback on your other devices, including Google Cast speakers and groups. Cast devices appear as they are discovered; frequently and recently chosen outputs rise to the top. Remote volume keeps your chosen level while Spotify updates. |
 | **Queue** | Add songs to the queue, or choose **Play next** to put a song or selection first when playing on this computer. |
 | **Themes** | Choose light, dark, system appearance, or custom colours, with one theme for light mode and one for dark mode that switch with the system. On Omarchy, follow your desktop theme, in the panel, selection and muted shades each theme defines ([details](https://spotifast.rocks/settings-and-files/#follow-an-omarchy-theme)). |

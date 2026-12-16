@@ -882,6 +882,25 @@ fn art_buckets(decoded: &image::DynamicImage) -> Option<Vec<(u64, [u8; 3])>> {
 /// Blur applied to the full-window lyrics backdrop.
 const LYRICS_BLUR: f32 = 9.0;
 
+/// How much more colourful the lyrics backdrop is than its art, so the
+/// colours still show under the black that keeps white words readable.
+const LYRICS_SATURATION: f32 = 1.45;
+
+/// `image` with its colours pushed `amount` times further from grey.
+fn vivid(mut image: egui::ColorImage, amount: f32) -> egui::ColorImage {
+    for pixel in image.pixels_mut() {
+        let [r, g, b, a] = pixel.to_srgba_unmultiplied();
+        let grey = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+        let push = |channel: u8| {
+            (grey + (f32::from(channel) - grey) * amount)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        *pixel = egui::Color32::from_rgba_unmultiplied(push(r), push(g), push(b), a);
+    }
+    image
+}
+
 /// Blur applied to a library thumbnail standing in for a cover.
 ///
 /// Softening happens at the same bounded size as the backdrop, so this is
@@ -943,7 +962,10 @@ impl LyricsBackdrop {
                 let result = match inner.fetch(&url).await {
                     Ok(bytes) => inner
                         .runtime
-                        .spawn_blocking(move || blurred_background(&bytes, LYRICS_BLUR))
+                        .spawn_blocking(move || {
+                            blurred_background(&bytes, LYRICS_BLUR)
+                                .map(|image| vivid(image, LYRICS_SATURATION))
+                        })
                         .await
                         .map_err(|error| error.to_string()),
                     Err(error) => Err(error),
@@ -1782,6 +1804,24 @@ mod tests {
         assert_eq!(held, Some(shown), "the old backdrop stays");
         assert!(backdrop.is_opaque(), "and it is still whole");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The lyrics backdrop's colours move away from grey; grey stays grey,
+    /// and see-through parts stay as see-through.
+    #[test]
+    fn a_vivid_backdrop_pushes_colours_from_grey() {
+        let image = egui::ColorImage::new(
+            [2, 1],
+            vec![
+                egui::Color32::from_rgb(120, 120, 120),
+                egui::Color32::from_rgba_unmultiplied(160, 100, 100, 128),
+            ],
+        );
+        let image = vivid(image, 1.5);
+        assert_eq!(image.pixels()[0], egui::Color32::from_rgb(120, 120, 120));
+        let [r, g, b, a] = image.pixels()[1].to_srgba_unmultiplied();
+        assert!(r > 160 && g < 100 && b < 100, "{:?}", [r, g, b]);
+        assert!(a.abs_diff(128) <= 1);
     }
 
     #[test]

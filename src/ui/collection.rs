@@ -552,7 +552,8 @@ pub struct Table<'a> {
     pub show_cover: bool,
     pub show_added: bool,
     pub show_added_by: bool,
-    /// Spotify's play counts, which only album pages show.
+    /// Spotify's play counts: on album pages once they arrived, and on
+    /// the other song tables while the playback session can read them.
     pub show_plays: bool,
     pub page: Page,
     pub loading: bool,
@@ -1286,6 +1287,10 @@ impl SongRows<'_, '_> {
                 false,
             );
             return;
+        }
+        // The plays column shows only in a table wide enough for it.
+        if table.show_plays && view.x_range.span() > PLAYS_FROM {
+            widgets::request_album_plays(self.app, item);
         }
         // Shift neighboring rows around the current drop slot.
         let shift = ui.ctx().animate_value_with_time(
@@ -2798,7 +2803,7 @@ pub fn top_songs(app: &mut App, ui: &mut egui::Ui) {
             show_cover: true,
             show_added: false,
             show_added_by: false,
-            show_plays: false,
+            show_plays: app.plays_in_lists(),
             page: Page::TopSongs,
             loading: app.home.top_songs_loading,
             error: None,
@@ -2961,7 +2966,7 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                             .is_some_and(|a| !a.starts_with("1970-01-01"))
                     }),
                     show_added_by: made_together,
-                    show_plays: false,
+                    show_plays: app.plays_in_lists(),
                     page: Page::Playlist(id.to_string()),
                     loading: page.items.loading,
                     error: page.items.error.as_deref(),
@@ -3093,6 +3098,7 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                 .push(Action::RequestPlayCounts(album.uri.clone()));
             let show_plays = app.has_play_counts(&album.uri);
             album_hero(app, ui, album, &page.tracks, preview.as_deref());
+            super::ratings::row(app, ui, album);
             let saved = app.is_saved(&album.uri).unwrap_or(false);
             let sort = app.table_sorts.get(&Page::Album(id.to_string())).copied();
             let table_view = prepare_table_view(
@@ -3588,7 +3594,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
             show_cover: true,
             show_added: true,
             show_added_by: false,
-            show_plays: false,
+            show_plays: app.plays_in_lists(),
             page: Page::LikedSongs,
             loading,
             error: error.as_deref(),

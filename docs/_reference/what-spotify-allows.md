@@ -92,7 +92,11 @@ clients. Spotifast uses its session for:
 - **Lyrics** when Spotify has them.
 - **Artist popular tracks.** The account's market-specific ranking and batched
   track details, with the Web API as fallback when the session cannot
-  supply them. This uses librespot's existing metadata support.
+  supply them. This uses librespot's existing metadata support, and the
+  artist overview Spotify's own artist page reads when the metadata ranks
+  nothing for the account's market. A personal app is refused the Web API's
+  list since February 2026; it then shows the artist's songs as search ranks
+  them.
 - **Related artists** through the private `queryArtistRelated` request used by
   Spotify's own clients, with the session's Login5 bearer and client token.
   It uses the configured HTTP transport and falls back to the Web API, which
@@ -135,8 +139,9 @@ clients. Spotifast uses its session for:
   songs, so a radio page plays the songs it shows rather than asking again.
 - **Audiobook detection** for saved shows, which the Web API lists as podcasts.
 - **Play counts** on album pages and an artist's popular songs, from the
-  Pathfinder queries Spotify's own pages make. The Web API has none. When
-  the read fails, the lists leave the counts out.
+  Pathfinder queries Spotify's own pages make, and in other song lists and
+  full screen lyrics from each song's album page query. The Web API has
+  none. When the read fails, the lists leave the counts out.
 - **Monthly listeners** on an artist page, from the same artist query. The
   Web API has no such number.
 - **Listening activity**: what the people the account follows are playing,

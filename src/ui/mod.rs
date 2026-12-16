@@ -8,6 +8,7 @@ pub(crate) mod devices;
 mod dialogs;
 pub(crate) mod friends;
 pub mod home;
+mod karaoke;
 mod keys;
 pub mod library;
 mod line;
@@ -18,6 +19,7 @@ pub mod player_bar;
 mod prerelease;
 pub mod queue;
 pub mod radio;
+mod ratings;
 pub mod search;
 pub mod settings;
 pub mod show;
@@ -356,6 +358,8 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                     audio_key_banner(app, ui);
                 } else if app.slow_banner {
                     slow_banner(app, ui);
+                } else if app.plays_note_due(&page) {
+                    plays_note(app, ui);
                 }
             }
             let page_key = page.encode();
@@ -447,6 +451,49 @@ fn slow_banner(app: &mut App, ui: &mut egui::Ui) {
             ),
         ],
         Some(Action::CloseSlowBanner),
+    );
+}
+
+/// A strip over a list of songs while Soloist plays without Spotifast's own
+/// Spotify connection, which the songs' play counts come from: a browser
+/// approval, asked once, brings them.
+fn plays_note(app: &mut App, ui: &mut egui::Ui) {
+    use crate::backend::LocalPlayback;
+    use crate::i18n::gettext;
+    let locale = app.locale;
+    let needed = gettext(locale, "Play counts need Spotify access");
+    let (title, busy, buttons) = match &app.local_playback {
+        LocalPlayback::Authorizing => (
+            gettext(locale, "Finish authorizing in your browser."),
+            true,
+            Vec::new(),
+        ),
+        LocalPlayback::Connecting => (gettext(locale, "Connecting to Spotify…"), true, Vec::new()),
+        LocalPlayback::WaitingForNetwork => {
+            (gettext(locale, "Waiting for network…"), true, Vec::new())
+        }
+        LocalPlayback::Failed(_) => (
+            needed,
+            false,
+            vec![(gettext(locale, "Try again"), Action::EnablePlayback)],
+        ),
+        LocalPlayback::Ready { .. } | LocalPlayback::Unavailable => (
+            needed,
+            false,
+            vec![(gettext(locale, "Authorize"), Action::EnablePlayback)],
+        ),
+    };
+    banner(
+        app,
+        ui,
+        &title,
+        &gettext(
+            locale,
+            "Soloist plays your music, but how often each song was played comes from Spotifast's own connection to Spotify. Approve it once in your browser: Spotify's lyrics, Made for you and listening activity come with it.",
+        ),
+        busy,
+        buttons,
+        Some(Action::ClosePlaysNote),
     );
 }
 

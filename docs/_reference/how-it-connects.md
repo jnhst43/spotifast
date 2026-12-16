@@ -72,9 +72,13 @@ Spotifast uses separate credentials for Web API access and local playback:
    station and reads its songs' details in one batched request.
    Play counts on album pages and an artist's popular songs come from the
    same Pathfinder queries Spotify's own album and artist pages make, with the
-   session's token and an already verified Web API grant. Albums are read once
+   session's token and an already verified Web API grant. Other song lists,
+   such as playlists, Liked Songs, search results and the queue, read the
+   album of each song whose row comes on screen, and full screen lyrics the
+   playing song's album; at most four of these reads run at once. Albums are read once
    per run; artist overviews are revalidated after ten minutes while viewed. A
-   failed first read leaves the column out; an artist refresh keeps previously
+   failed first read leaves the column out, or in other lists those songs'
+   counts, and is tried again a minute later; an artist refresh keeps previously
    received counts visible. The artist query also carries the monthly listeners
    shown on the artist page.
 
@@ -110,11 +114,17 @@ error, the browser stays closed, and a saved playback approval is kept.
 Artist pages read popular tracks over the verified account's local playback
 session when it is ready. The list uses that account's country, or Spotify's
 worldwide (`ZZ`) ranking when its country is absent, and keeps the first ten
-tracks in Spotify's order. Track details arrive in one metadata batch. If the
+tracks in Spotify's order. When the artist's metadata ranks neither, the
+session asks the `queryArtistOverview` request that also supplies play
+counts, which ranks the songs for the account's market as Spotify's own
+artist page does. Track details arrive in one metadata batch. If the
 session is unavailable or cannot answer, the Web API remains the fallback,
 including its rate limits. It goes to a shared grant from before 0.14.2
 while one is signed in, and otherwise to the personal app, which Spotify may
-refuse it. A different account's playback
+refuse it. When it refuses outright, the personal app searches the catalogue
+for `artist:"<name>"` instead and keeps the artist's own songs among the ten
+results, in search's order: close to Spotify's ranking, though not the same
+list. A different account's playback
 session never supplies this list.
 An explicitly empty ranking is kept. If a nonempty ranking resolves to no
 tracks, the Web API gets its turn rather than showing a false empty answer.
@@ -290,9 +300,15 @@ song whose audio does not arrive is skipped as before.
   while the saved rows remain visible. Manual refresh starts immediately.
   Like and Unlike are kept over lagging reads until Spotify confirms them.
 - Spotifast has no telemetry, analytics, or hosted service. When the lyrics
-  panel is open and neither Spotify nor a local file has lyrics, it sends
+  panel is open, unless a local file has timed lyrics of its own, it sends
   the track's artist, title, album, and length to
-  [lrclib.net](https://lrclib.net). It also checks
+  [lrclib.net](https://lrclib.net), its title and artist to NetEase Cloud
+  Music, and its Spotify ID to the AMLL TTML database on
+  raw.githubusercontent.com ([Lyrics from several sources](#lyrics-from-several-sources)). When an
+  album's page opens, it sends the album's Spotify ID to Wikidata, its
+  Spotify link or MusicBrainz ID to MusicBrainz, and the title of its
+  English Wikipedia article to Wikipedia ([Album ratings](#album-ratings)).
+  It also checks
   api.github.com once a day for updates. You can turn off automatic checks in
   Settings, or request one there at any time. On macOS, **Check for Updates**
   is also in the application menu. On a connection the system reports as
@@ -782,6 +798,61 @@ When a proxy is configured, only its name is resolved locally. The target
 name is sent through CONNECT, and a proxy failure never falls back to a
 direct connection. Proxy URLs and credentials are not logged by this
 connector. The change adds no destination or background polling.
+
+## Lyrics from several sources
+
+Opening lyrics asks every source at once, unless the song is a local file
+with timed lyrics of its own, which show as they are:
+
+- Spotify, through the playback session, as before. Lyrics Spotify times
+  syllable by syllable follow the song line by line rather than showing as
+  plain text.
+- The [AMLL TTML database](https://github.com/amll-dev/amll-ttml-db), a
+  community collection of lyrics timed word by word, by the song's Spotify ID.
+  The file comes from raw.githubusercontent.com; a song it lacks is a 404.
+- NetEase Cloud Music, by title and artist, at interface.music.163.com. The
+  song it finds must match the title, the artist and, within three seconds,
+  the length. The AMLL database is asked for that song's NetEase ID first;
+  otherwise NetEase's own lyrics are read, timed word by word when it has
+  them, with the credits for writers and producers left out.
+- LRCLIB, by artist, title, album and length, as before.
+- The local file's own untimed lyrics, when it has some.
+
+Words timed one by one beat lines timed one by one, which beat plain text.
+Between answers of the same kind the more trusted source wins: for words
+timed one by one the AMLL database, then NetEase, then LRCLIB; for the rest
+Spotify, then LRCLIB, NetEase and the AMLL database, and a local file's own
+words before any of them. Spotifast stops waiting once no source still asked
+could do better, and shows timed lines that arrive while a source that times
+each word may still answer. The answers of the AMLL database and NetEase are
+cached for a month, and "no lyrics" for a week. A failure of theirs or
+Spotify's is not shown: only LRCLIB's failure shows, and only when no source
+found anything.
+
+## Album ratings
+
+An album's page shows what critics and listeners made of the album, from
+open sources that let apps read them. It is looked up once, when the page
+first opens; a look that failed is tried again on a visit a minute later.
+
+- Wikidata, at query.wikidata.org, by the album's Spotify ID: one query
+  answers with the album's English Wikipedia article, its MusicBrainz
+  release group, and its pages on Album of the Year and Rate Your Music.
+- MusicBrainz, at musicbrainz.org, by that release group, or else by the
+  album's Spotify link and the release MusicBrainz links to it: the average
+  of its listeners' ratings, out of 5. Requests leave at least a second
+  apart, and a busy answer is asked again twice, as MusicBrainz asks. An
+  album Wikidata did not know by its Spotify ID is then asked for by its
+  release group.
+- English Wikipedia, at en.wikipedia.org, by the article's title: the
+  article's ratings table gives Metacritic's average, other averages such as
+  AnyDecentMusic?'s, and single critics' scores.
+
+Album of the Year and Rate Your Music offer apps no way to read their scores
+and do not allow reading their pages by program, so Spotifast never contacts
+them: their buttons open the album's page there, or a search for the album
+when Wikidata knows no page, in the browser. All three sources go through
+the proxy, like every other request.
 
 ## Proxy
 

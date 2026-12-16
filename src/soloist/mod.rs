@@ -640,9 +640,18 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         .arg("--cache-dir")
         .arg(data.join("cache"))
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(not(windows))]
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    let (stdout, stderr) = {
+        let (stdout, stdout_end) = std::io::pipe().context(Failure::NotReady)?;
+        let (stderr, stderr_end) = std::io::pipe().context(Failure::NotReady)?;
+        command.stdout(stdout_end).stderr(stderr_end);
+        (stdout, stderr)
+    };
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     // What makes realtime for its audio threads safe to ask for.
@@ -663,8 +672,13 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
     let mut outputs: Vec<Output> = Vec::new();
     #[cfg(target_os = "linux")]
     outputs.extend(terminal.map(terminal::reader));
-    outputs.extend(child.stdout.take().map(|stdout| Box::new(stdout) as Output));
-    outputs.extend(child.stderr.take().map(|stderr| Box::new(stderr) as Output));
+    #[cfg(not(windows))]
+    {
+        outputs.extend(child.stdout.take().map(|stdout| Box::new(stdout) as Output));
+        outputs.extend(child.stderr.take().map(|stderr| Box::new(stderr) as Output));
+    }
+    #[cfg(windows)]
+    outputs.extend([stdout, stderr].into_iter().filter_map(synchronous::output));
     keep_output(
         &data.join("soloist-output.log"),
         redact::Redaction::new(&key.value, &key.account),
@@ -1014,6 +1028,99 @@ async fn keep_output(
 }
 
 type Output = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+
+/// Soloist's output on Windows, read without Tokio's child pipes.
+///
+/// Tokio reads a child's piped output on Windows with blocking reads of the
+/// asynchronous end of a named pipe. When Windows wakes such a read before it
+/// has finished, the standard library ends the whole process ("I/O error:
+/// operation failed to complete synchronously"), which closed Spotifast now
+/// and then while Soloist played. Pipes from `std::io::pipe` are synchronous
+/// at both ends, so a read there returns only once it is done; a thread of
+/// its own reads each one.
+#[cfg(windows)]
+mod synchronous {
+    use super::Output;
+    use std::io::Read;
+    use tokio::io::AsyncWriteExt;
+
+    /// What a thread copies from `pipe` until the child closes it, or until
+    /// the reader of the returned stream is gone.
+    pub(super) fn output(mut pipe: std::io::PipeReader) -> Option<Output> {
+        let runtime = tokio::runtime::Handle::current();
+        let (reader, mut writer) = tokio::io::duplex(64 * 1024);
+        std::thread::Builder::new()
+            .name("soloist-output".into())
+            .spawn(move || {
+                let mut buffer = [0; 8192];
+                while let Ok(read @ 1..) = pipe.read(&mut buffer) {
+                    if runtime.block_on(writer.write_all(&buffer[..read])).is_err() {
+                        break;
+                    }
+                }
+            })
+            .inspect_err(|error| log::warn!("Soloist's output is not read: {error}"))
+            .ok()?;
+        Some(Box::new(reader))
+    }
+
+    /// Runs `command` to its end and returns how it exited and what it wrote
+    /// to its standard output.
+    pub(super) async fn printed(
+        mut command: tokio::process::Command,
+    ) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+        let (mut pipe, end) = std::io::pipe()?;
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(end)
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn()?;
+        // The command holds this process's copy of the writing end: let it
+        // go, or the read below would never reach the end.
+        drop(command);
+        let read = tokio::task::spawn_blocking(move || {
+            let mut printed = Vec::new();
+            pipe.read_to_end(&mut printed).map(|_| printed)
+        });
+        let status = child.wait().await?;
+        let printed = read.await.map_err(std::io::Error::other)??;
+        Ok((status, printed))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use tokio::io::AsyncReadExt;
+
+        fn echo(text: &str) -> tokio::process::Command {
+            let mut command = tokio::process::Command::new("cmd");
+            command.args(["/C", "echo", text]);
+            command
+        }
+
+        /// What the child writes arrives whole, and the stream ends once the
+        /// child has exited.
+        #[tokio::test]
+        async fn the_output_arrives_and_ends_with_the_child() {
+            let (pipe, end) = std::io::pipe().unwrap();
+            let mut command = echo("listening");
+            command.stdin(std::process::Stdio::null()).stdout(end);
+            let mut child = command.spawn().unwrap();
+            drop(command);
+            let mut output = super::output(pipe).unwrap();
+            let mut text = String::new();
+            output.read_to_string(&mut text).await.unwrap();
+            assert_eq!(text, "listening\r\n");
+            assert!(child.wait().await.unwrap().success());
+        }
+
+        #[tokio::test]
+        async fn a_finished_command_reports_what_it_printed() {
+            let (status, printed) = super::printed(echo("1.2.3")).await.unwrap();
+            assert!(status.success());
+            assert_eq!(printed, b"1.2.3\r\n");
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod terminal {

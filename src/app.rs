@@ -404,6 +404,18 @@ pub enum PlayCountRead {
 /// How long a failed play count read waits before a visit asks again.
 const PLAY_COUNT_RETRY: Duration = Duration::from_secs(60);
 
+/// Where the ratings of one album stand.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RatingsRead {
+    Asked,
+    Answered(std::sync::Arc<crate::ratings::AlbumRatings>),
+    /// The look failed then; a visit asks again after `RATINGS_RETRY`.
+    Failed(Instant),
+}
+
+/// How long a failed ratings look waits before a visit asks again.
+const RATINGS_RETRY: Duration = Duration::from_secs(60);
+
 /// How long a user name lookup that failed waits before it is asked again,
 /// as for a rate limit; each further wait doubles.
 const USER_NAME_RETRY: Duration = Duration::from_secs(60);
@@ -937,6 +949,8 @@ pub struct App {
     /// albums and artists in `play_count_reads`, and each of those artists'
     /// monthly listeners by artist URI.
     pub play_counts: HashMap<String, u64>,
+    /// What critics and listeners made of each album looked up, by URI.
+    pub album_ratings: HashMap<String, RatingsRead>,
     /// Albums and artists whose play counts were asked for, by URI.
     pub play_count_reads: HashMap<String, PlayCountRead>,
     artist_metadata_reads: HashMap<String, ArtistMetadataRead>,
@@ -1610,6 +1624,7 @@ impl App {
                 .collect(),
             user_names: HashMap::new(),
             play_counts: HashMap::new(),
+            album_ratings: HashMap::new(),
             play_count_reads: HashMap::new(),
             artist_prereleases: HashMap::new(),
             artist_metadata_reads: HashMap::new(),
@@ -3315,6 +3330,13 @@ impl App {
                     generation,
                     result,
                 } => self.receive_play_counts(uri, generation, result),
+                Event::AlbumRatings { uri, result } => {
+                    let read = match result {
+                        Ok(ratings) => RatingsRead::Answered(std::sync::Arc::new(ratings)),
+                        Err(_) => RatingsRead::Failed(Instant::now()),
+                    };
+                    self.album_ratings.insert(uri, read);
+                }
                 Event::AudiobookShows(uris) => {
                     self.audiobook_shows.extend(uris);
                 }
@@ -5980,6 +6002,7 @@ impl App {
                 && !self.motion.reduced()
                 && self.applied_dark.is_some()
                 && !self.settings.winamp_window
+                && self.window_on_screen(ctx)
             {
                 self.theme_transition.begin(ctx);
                 if self.theme_transition.holding(ctx) {
@@ -5995,6 +6018,22 @@ impl App {
             self.accent_missing.clear();
             self.accent_failed.clear();
         }
+    }
+
+    /// Whether the window is on screen, with pixels to take a picture of:
+    /// not hidden to the tray and not minimized. A minimized window on
+    /// Windows is zero pixels wide, and egui's renderer panics when asked
+    /// for a picture of one, which took the whole app down when the system
+    /// changed between light and dark meanwhile.
+    fn window_on_screen(&self, ctx: &egui::Context) -> bool {
+        !self.window_hidden
+            && ctx.input(|input| {
+                let viewport = input.viewport();
+                viewport.minimized != Some(true)
+                    && viewport
+                        .inner_rect
+                        .is_none_or(|rect| rect.width() > 0.0 && rect.height() > 0.0)
+            })
     }
 
     fn handle_tray(&mut self) {
@@ -8398,24 +8437,35 @@ impl App {
         next
     }
 
+    /// Looks up the ratings of the album `uri` once, and again on a visit a
+    /// minute after a look that failed. Nothing is asked while offline.
+    pub fn request_album_ratings(&mut self, uri: &str) {
+        let due = match self.album_ratings.get(uri) {
+            None => true,
+            Some(RatingsRead::Failed(at)) => at.elapsed() >= RATINGS_RETRY,
+            Some(_) => false,
+        };
+        if due && self.network_reachable && uri.starts_with("spotify:album:") {
+            self.album_ratings
+                .insert(uri.to_string(), RatingsRead::Asked);
+            self.backend.send(Command::AlbumRatings(uri.to_string()));
+        }
+    }
+
+    /// The ratings found for the album `uri`, once they are in.
+    pub fn album_ratings(&self, uri: &str) -> Option<&crate::ratings::AlbumRatings> {
+        match self.album_ratings.get(uri)? {
+            RatingsRead::Answered(ratings) => Some(ratings),
+            _ => None,
+        }
+    }
+
     /// Asks for the play counts of the album or artist `uri`, while
     /// the playback session can read them. A read that failed is asked
     /// again on a visit a minute later. Successful artist overviews are
     /// revalidated after ten minutes to discover newly announced countdowns.
     pub fn request_play_counts(&mut self, uri: &str) {
-        if !self.local_ready || !self.network_reachable {
-            return;
-        }
-        let due = match self.play_count_reads.get(uri) {
-            None => true,
-            Some(PlayCountRead::Failed(at)) => at.elapsed() >= PLAY_COUNT_RETRY,
-            Some(PlayCountRead::Answered | PlayCountRead::Empty) => self
-                .artist_metadata_reads
-                .get(uri)
-                .is_some_and(|read| read.received_at.elapsed() >= ARTIST_METADATA_REFRESH),
-            Some(PlayCountRead::Asked) => false,
-        };
-        if due {
+        if self.play_counts_due(uri) {
             self.play_count_reads
                 .insert(uri.to_string(), PlayCountRead::Asked);
             self.backend.send(Command::PlayCounts {
@@ -8423,6 +8473,54 @@ impl App {
                 generation: self.play_count_generation,
             });
         }
+    }
+
+    /// Whether asking for the play counts of the album or artist `uri` would
+    /// send a read now (`request_play_counts`). A song list asks only then,
+    /// so a row drawn on every frame does not ask on every frame.
+    pub fn play_counts_due(&self, uri: &str) -> bool {
+        if !self.local_ready || !self.network_reachable {
+            return false;
+        }
+        match self.play_count_reads.get(uri) {
+            None => true,
+            Some(PlayCountRead::Failed(at)) => at.elapsed() >= PLAY_COUNT_RETRY,
+            Some(PlayCountRead::Answered | PlayCountRead::Empty) => self
+                .artist_metadata_reads
+                .get(uri)
+                .is_some_and(|read| read.received_at.elapsed() >= ARTIST_METADATA_REFRESH),
+            Some(PlayCountRead::Asked) => false,
+        }
+    }
+
+    /// Whether song lists can show Spotify's play counts: the playback
+    /// session reads them, album by album, as their rows come on screen.
+    pub fn plays_in_lists(&self) -> bool {
+        self.local_ready
+    }
+
+    /// Whether `page`, a list of songs, says that their play counts wait for
+    /// Spotifast's own Spotify connection. Soloist plays without it, so the
+    /// counts never come until the listener approves it once (or closes the
+    /// note). A free account could not use it, so it is not offered there.
+    pub fn plays_note_due(&self, page: &Page) -> bool {
+        matches!(
+            page,
+            Page::Album(_)
+                | Page::Playlist(_)
+                | Page::LikedSongs
+                | Page::TopSongs
+                | Page::Artist(_)
+        ) && self.settings.soloist_enabled
+            && !self.local_ready
+            && !self.settings.plays_note_closed
+            && self.network_reachable
+            && matches!(self.auth, AuthStatus::Connected { .. })
+            && self
+                .user
+                .as_ref()
+                .and_then(|user| user.product.as_deref())
+                .is_none_or(|product| product == "premium")
     }
 
     /// Whether Spotify's play counts for the album or artist `uri` arrived,
@@ -13901,6 +13999,10 @@ impl App {
                 self.audio_key_banner = false;
                 self.audio_key_banner_closed = true;
             }
+            Action::ClosePlaysNote => {
+                self.settings.plays_note_closed = true;
+                self.settings_dirty = true;
+            }
             Action::PlayOnAnotherDevice => {
                 if !self.show_devices {
                     self.apply(Action::ToggleDevicesPopup, ctx);
@@ -14558,6 +14660,7 @@ impl App {
                 }
             }
             Action::RequestPlayCounts(uri) => self.request_play_counts(&uri),
+            Action::RequestAlbumRatings(uri) => self.request_album_ratings(&uri),
             Action::SetPrereleaseSaved { uri, saved } => {
                 if self.local_ready {
                     for page in self.album_pages.values_mut() {
@@ -17378,13 +17481,15 @@ mod tests {
             }
             app.lyrics = Loadable::Loaded(Some(crate::lyrics::Lyrics {
                 lines: (0..80)
-                    .map(|i| crate::lyrics::Line {
-                        at_ms: Some(i * 5000),
-                        text: format!("Autoscroll lyric line {i}"),
+                    .map(|i| {
+                        crate::lyrics::Line::at(
+                            Some(i * 5000),
+                            format!("Autoscroll lyric line {i}"),
+                        )
                     })
                     .collect(),
                 synced: true,
-                instrumental: false,
+                ..crate::lyrics::Lyrics::default()
             }));
             if let Some(remote) = &mut app.remote {
                 remote.state.is_playing = false;
@@ -26666,6 +26771,50 @@ mod tests {
         assert_eq!(app.palette, Palette::dark());
         frame(&mut app, 0.5);
         assert_eq!(app.palette, Palette::light(), "no picture came: apply");
+    }
+
+    /// A minimized window has no pixels on Windows, and egui panics when
+    /// asked for a picture of it: the new colours apply at once instead.
+    #[test]
+    fn a_minimized_window_changes_colours_without_a_picture() {
+        let ctx = egui::Context::default();
+        let mut app = test_app("theme-minimized");
+        app.reveal_theme_changes = true;
+        let frame = |app: &mut App, time: f64, minimized: bool| {
+            let mut input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.minimized = Some(minimized);
+            viewport.inner_rect = (!minimized).then(|| {
+                egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(1200.0, 800.0))
+            });
+            let mut output = ctx.run_ui(input, |ui| app.apply_theme(ui.ctx()));
+            output.textures_delta.clear();
+            output
+                .viewport_output
+                .remove(&egui::ViewportId::ROOT)
+                .map(|viewport| viewport.commands)
+                .unwrap_or_default()
+        };
+        let pictured = |commands: &[egui::ViewportCommand]| {
+            commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Screenshot(_)))
+        };
+        ctx.set_theme(egui::ThemePreference::Dark);
+        frame(&mut app, 0.0, false);
+
+        ctx.set_theme(egui::ThemePreference::Light);
+        let commands = frame(&mut app, 0.1, true);
+        assert_eq!(app.palette, Palette::light(), "applied at once");
+        assert!(!pictured(&commands), "no picture of an empty window");
+
+        ctx.set_theme(egui::ThemePreference::Dark);
+        let commands = frame(&mut app, 0.2, false);
+        assert_eq!(app.palette, Palette::light(), "on screen, it waits again");
+        assert!(pictured(&commands));
     }
 
     #[test]

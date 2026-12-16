@@ -208,14 +208,24 @@ play keeps the Spotify playback request, and the song stops at its end.
 Lyrics also keep their existing sources. Spotify's own lyrics are tried when
 the separate librespot session is signed in, even while Soloist plays. Soloist
 does not supply lyrics through its API or replace that session's login. Without
-it, cached Spotify lyrics remain usable and LRCLIB provides the fallback.
+it, cached Spotify lyrics remain usable, and the AMLL TTML database, NetEase
+Cloud Music and LRCLIB provide the rest.
 If these features are missing, choose **Settings → Spotify Soloist → Spotify
 access → Authorize**. This separate browser approval enables Made for you, listening
-activity and Spotify lyrics while keeping Soloist selected. The listening
-activity panel also offers this approval when its connection is missing.
+activity, Spotify lyrics and the play counts in song lists while keeping
+Soloist selected. The listening activity panel also offers this approval when
+its connection is missing, and so do albums, playlists, Liked Songs, top
+songs and artists: a note above them says the play counts need it, with an
+**Authorize** button. Once closed, the note stays closed.
 Temporary LRCLIB overloads are retried, then search is tried if the exact lookup
 is still unavailable. Previously cached lyrics remain available during an
 outage; a failed request is never saved as "no lyrics".
+
+On Windows, Soloist's log lines reach Spotifast through plain pipes that
+threads of their own read. The standard pipes for a child process are opened
+for overlapped I/O and Tokio reads them with plain reads; one still pending
+when Windows woke the reader stopped the whole app with "operation failed to
+complete synchronously".
 
 Soloist names only the first songs of its queue and sends the rest as bare
 song links. While the separate librespot session is signed in to the same

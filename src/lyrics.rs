@@ -1,22 +1,40 @@
-//! Lyrics for the playing track, from Spotify, a local file or LRCLIB.
+//! Lyrics for the playing track, from a local file, the AMLL TTML DB,
+//! Spotify, NetEase Cloud Music or LRCLIB.
 //!
-//! [LRCLIB](https://lrclib.net) provides plain and LRC-synced lyrics without an
-//! account or key. Spotifast tries Spotify's transcription first when the
-//! playback session is signed in, then LRCLIB.
+//! Every source is asked at once and the best answer wins (`best_of`):
+//! words timed one by one, for karaoke, over timed lines, and timed lines
+//! over words without timing. Among answers of one quality, a source that
+//! knows the track by its ID comes before one that searches for it by name
+//! (`trust`).
 //!
-//! Matching starts with an exact lookup, then ranks search results. Track
-//! length is the strongest signal for distinguishing versions with the same
-//! title.
+//! The [AMLL TTML DB](https://github.com/amll-dev/amll-ttml-db) keeps
+//! hand-timed words by Spotify and NetEase track ID. NetEase Cloud Music
+//! times most of its catalogue word by word. Spotify's transcription is
+//! timed by line. [LRCLIB](https://lrclib.net) provides plain and
+//! LRC-synced lyrics without an account or key.
+//!
+//! Matching by name starts with an exact lookup, then ranks search results.
+//! Track length is the strongest signal for distinguishing versions with the
+//! same title.
 
+mod amll;
+mod netease;
+mod ttml;
+
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
 const API: &str = "https://lrclib.net/api";
+/// A last word that no stamp ends lasts this long in enhanced LRC.
+const OPEN_WORD: u32 = 1_000;
 /// Lyrics do not change; a cached answer is good for this long.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A cached "Spotify has none" is good for this long: it may be wrong, and
@@ -44,11 +62,166 @@ pub struct Query {
     pub duration_ms: u32,
 }
 
+/// One timed piece of a sung line: a syllable or a word, as the source
+/// times it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Syllable {
+    pub start_ms: u32,
+    pub end_ms: u32,
+    /// Its letters, and the space after them where a word ends.
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     /// When the line starts; `None` in lyrics that carry no timing.
     pub at_ms: Option<u32>,
     pub text: String,
+    /// When its last word ends, where the timing says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u32>,
+    /// The words as they are sung, for karaoke. Joined, they are `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syllables: Vec<Syllable>,
+    /// Backing vocals sung along with the line, timed the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<Syllable>,
+    /// Sung by the other voice of a duet, so drawn against the other edge.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub opposite: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl Line {
+    /// A line that starts at `at_ms`, if it is timed, with no timing for its
+    /// words.
+    pub fn at(at_ms: Option<u32>, text: impl Into<String>) -> Self {
+        Self {
+            at_ms,
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    /// A line sung word by word; `None` when it has no words. It starts
+    /// with its first word and ends with its last, backing vocals included,
+    /// or earlier and later where `begin` and `end` say. A line of backing
+    /// vocals alone sings them as its words.
+    pub fn sung(
+        begin: Option<u32>,
+        end: Option<u32>,
+        mut syllables: Vec<Syllable>,
+        mut background: Vec<Syllable>,
+        opposite: bool,
+    ) -> Option<Self> {
+        tidy(&mut syllables);
+        tidy(&mut background);
+        if syllables.is_empty() {
+            syllables = std::mem::take(&mut background);
+        }
+        let text = joined(&syllables);
+        if text.is_empty() {
+            return None;
+        }
+        let first = syllables
+            .iter()
+            .chain(&background)
+            .map(|syllable| syllable.start_ms)
+            .min()?;
+        let last = syllables
+            .iter()
+            .chain(&background)
+            .map(|syllable| syllable.end_ms)
+            .max()?;
+        Some(Self {
+            at_ms: Some(begin.map_or(first, |begin| begin.min(first))),
+            text,
+            end_ms: Some(end.map_or(last, |end| end.max(last))),
+            syllables,
+            background,
+            opposite,
+        })
+    }
+
+    /// The backing vocals as one line of text.
+    pub fn background_text(&self) -> String {
+        joined(&self.background)
+    }
+}
+
+/// Drops pieces without letters, carrying their space to the piece before,
+/// starts the first at its first letter, and keeps each piece's end at or
+/// after its start.
+fn tidy(syllables: &mut Vec<Syllable>) {
+    let mut kept: Vec<Syllable> = Vec::with_capacity(syllables.len());
+    for mut syllable in syllables.drain(..) {
+        syllable.text = syllable.text.replace(['\r', '\n', '\t'], " ");
+        syllable.end_ms = syllable.end_ms.max(syllable.start_ms);
+        if syllable.text.trim().is_empty() {
+            if let Some(last) = kept.last_mut()
+                && !syllable.text.is_empty()
+                && !last.text.ends_with(' ')
+            {
+                last.text.push(' ');
+            }
+            continue;
+        }
+        if kept.is_empty() {
+            syllable.text = syllable.text.trim_start().to_string();
+        }
+        kept.push(syllable);
+    }
+    *syllables = kept;
+}
+
+/// The words of `syllables` as one line of text.
+fn joined(syllables: &[Syllable]) -> String {
+    let text: String = syllables
+        .iter()
+        .map(|syllable| syllable.text.as_str())
+        .collect();
+    text.trim_end().to_string()
+}
+
+/// Where lyrics came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Source {
+    /// The playing file's own tags or the `.lrc` file beside it.
+    LocalFile,
+    Amll,
+    Spotify,
+    NetEase,
+    Lrclib,
+}
+
+impl Source {
+    /// The source's own name, as it credits itself.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LocalFile => "the file",
+            Self::Amll => "AMLL TTML DB",
+            Self::Spotify => "Spotify",
+            Self::NetEase => "NetEase Cloud Music",
+            Self::Lrclib => "LRCLIB",
+        }
+    }
+}
+
+/// How well lyrics follow the song, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Quality {
+    /// Every word timed, so the line being sung fills as it is sung.
+    Karaoke,
+    /// Every line timed.
+    Lines,
+    /// Words without timing.
+    Plain,
+    /// The source knows there are no words.
+    Instrumental,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,9 +231,58 @@ pub struct Lyrics {
     pub synced: bool,
     /// The database knows there are no words.
     pub instrumental: bool,
+    /// Every line with words also times them one by one, so the line being
+    /// sung fills word by word.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub karaoke: bool,
+    /// Where the words came from, credited under them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    /// Who transcribed them, where the source says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credits: Vec<String>,
 }
 
 impl Lyrics {
+    /// Lyrics of `lines` from `source`: synced when every line is timed,
+    /// then in the order they are sung, and karaoke when every line with
+    /// words times them one by one. `None` without lines.
+    pub fn timed(mut lines: Vec<Line>, source: Source) -> Option<Self> {
+        lines.retain(|line| !line.text.is_empty() || line.at_ms.is_some());
+        if lines.iter().all(|line| line.text.is_empty()) {
+            return None;
+        }
+        let synced = lines.iter().all(|line| line.at_ms.is_some());
+        if synced {
+            lines.sort_by_key(|line| line.at_ms);
+        }
+        let karaoke = synced
+            && lines
+                .iter()
+                .filter(|line| !line.text.is_empty())
+                .all(|line| !line.syllables.is_empty());
+        Some(Self {
+            lines,
+            synced,
+            karaoke,
+            source: Some(source),
+            ..Self::default()
+        })
+    }
+
+    /// How well these lyrics follow the song.
+    pub fn quality(&self) -> Quality {
+        if self.instrumental {
+            Quality::Instrumental
+        } else if self.synced && self.karaoke {
+            Quality::Karaoke
+        } else if self.synced {
+            Quality::Lines
+        } else {
+            Quality::Plain
+        }
+    }
+
     /// The line being sung at `position_ms`, or `None` before the first one
     /// starts and for lyrics without timing.
     pub fn active_line(&self, position_ms: u32) -> Option<usize> {
@@ -72,12 +294,27 @@ impl Lyrics {
             .partition_point(|line| line.at_ms.is_some_and(|at| at <= position_ms));
         started.checked_sub(1)
     }
+
+    /// Whether line `index`, though no longer the line [`Self::active_line`]
+    /// names, is still being sung at `position_ms`: timing that says where
+    /// lines end can have two voices of a duet singing at once.
+    pub fn still_sung(&self, index: usize, position_ms: u32) -> bool {
+        self.synced
+            && self.lines.get(index).is_some_and(|line| {
+                line.at_ms.is_some_and(|at| at <= position_ms)
+                    && line.end_ms.is_some_and(|end| position_ms < end)
+            })
+    }
 }
 
 /// Parses Spotify's `color-lyrics` response.
 pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
     let lyrics = json.get("lyrics")?;
-    let synced = lyrics.get("syncType").and_then(|value| value.as_str()) == Some("LINE_SYNCED");
+    // Syllable-synced answers time their lines as well.
+    let synced = matches!(
+        lyrics.get("syncType").and_then(|value| value.as_str()),
+        Some("LINE_SYNCED" | "SYLLABLE_SYNCED")
+    );
     let lines: Vec<Line> = lyrics
         .get("lines")?
         .as_array()?
@@ -96,10 +333,7 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
                         .or_else(|| value.as_u64().and_then(|n| u32::try_from(n).ok()))
                 })
                 .filter(|_| synced);
-            Some(Line {
-                at_ms,
-                text: text.to_string(),
-            })
+            Some(Line::at(at_ms, text))
         })
         .collect();
     if lines.is_empty() {
@@ -109,7 +343,8 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
     Some(Lyrics {
         lines,
         synced,
-        instrumental: false,
+        source: Some(Source::Spotify),
+        ..Lyrics::default()
     })
 }
 
@@ -149,6 +384,194 @@ pub async fn fetch(
     query: &Query,
 ) -> Result<Option<Lyrics>> {
     fetch_from(http, API, cache_dir, query).await
+}
+
+/// Hand-timed words for the Spotify track `id` from the AMLL TTML DB,
+/// remembered like every other answer.
+pub async fn amll(http: &reqwest::Client, cache_dir: &Path, id: &str) -> Result<Option<Lyrics>> {
+    let shelf = amll::Shelf::Spotify;
+    remembered(
+        cache_dir.join(shelf.cache_name(id)),
+        amll::fetch(http, shelf, id),
+    )
+    .await
+}
+
+/// Words from NetEase Cloud Music for the recording `query` names, timed
+/// word by word where NetEase has that. The AMLL TTML DB's file for the
+/// NetEase song comes first.
+pub async fn netease(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    query: &Query,
+) -> Result<Option<Lyrics>> {
+    remembered(
+        cache_dir.join(format!("netease-{}.json", cache_key(query))),
+        netease::fetch(http, query),
+    )
+    .await
+}
+
+/// The answer remembered at `path` while it is fresh, or else `ask`'s,
+/// remembered there. When `ask` fails, words found before still help; an
+/// old "none" never stands in for a failure.
+async fn remembered(
+    path: PathBuf,
+    ask: impl Future<Output = Result<Option<Lyrics>>>,
+) -> Result<Option<Lyrics>> {
+    if let Some(cached) = cached(&path) {
+        return Ok(cached);
+    }
+    match ask.await {
+        Ok(found) => {
+            store(&path, &found);
+            Ok(found)
+        }
+        Err(error) => previously_found(&path).map(Some).ok_or(error),
+    }
+}
+
+// ---- choosing ---------------------------------------------------------------
+
+/// One source asked for the playing track's lyrics.
+pub struct Candidate<'a> {
+    source: Source,
+    decisive: bool,
+    answer: BoxFuture<'a, Result<Option<Lyrics>>>,
+}
+
+impl<'a> Candidate<'a> {
+    pub fn new(
+        source: Source,
+        answer: impl Future<Output = Result<Option<Lyrics>>> + Send + 'a,
+    ) -> Self {
+        Self {
+            source,
+            decisive: false,
+            answer: answer.boxed(),
+        }
+    }
+
+    /// A source whose failure is what the listener sees when no source finds
+    /// anything, so they can try again, rather than "no lyrics". The others
+    /// failing only leaves them out.
+    pub fn decisive(mut self) -> Self {
+        self.decisive = true;
+        self
+    }
+}
+
+/// How good an answer is: its quality, then how far its source is trusted
+/// with that quality. Smaller is better.
+type Rank = (Quality, u8);
+
+/// How far `source` is trusted with lyrics of `quality`, most first: the
+/// listener's own file, then sources that know the track by its ID, then
+/// searches by name. NetEase times words for nearly everything it has, where
+/// Spotify and LRCLIB time lines.
+fn trust(source: Source, quality: Quality) -> u8 {
+    const KARAOKE: [Source; 5] = [
+        Source::LocalFile,
+        Source::Amll,
+        Source::NetEase,
+        Source::Spotify,
+        Source::Lrclib,
+    ];
+    const LINES: [Source; 5] = [
+        Source::LocalFile,
+        Source::Spotify,
+        Source::Lrclib,
+        Source::NetEase,
+        Source::Amll,
+    ];
+    let order = if quality == Quality::Karaoke {
+        &KARAOKE
+    } else {
+        &LINES
+    };
+    order
+        .iter()
+        .position(|held| *held == source)
+        .map_or(u8::MAX, |at| at as u8)
+}
+
+/// The best answer `source` could still give: karaoke from the source it
+/// would come from. A NetEase search can end in the AMLL TTML DB's file.
+fn best_possible(source: Source) -> Rank {
+    let from = match source {
+        Source::NetEase => Source::Amll,
+        other => other,
+    };
+    (Quality::Karaoke, trust(from, Quality::Karaoke))
+}
+
+fn rank(lyrics: &Lyrics, source: Source) -> Rank {
+    let quality = lyrics.quality();
+    (quality, trust(source, quality))
+}
+
+/// Asks every candidate at once and keeps the best answer, without waiting
+/// for sources that could no longer beat it. Lyrics without a source take
+/// their candidate's. Nothing found is `Ok(None)`, unless a decisive source
+/// failed. While better answers may still come, `sooner` sees each timed
+/// answer that beats those before it, so it can be shown in the meantime.
+pub async fn best_of(
+    candidates: Vec<Candidate<'_>>,
+    mut sooner: impl FnMut(&Lyrics),
+) -> Result<Option<Lyrics>> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let mut waiting: Vec<Source> = candidates
+        .iter()
+        .map(|candidate| candidate.source)
+        .collect();
+    let mut answers: FuturesUnordered<_> =
+        candidates
+            .into_iter()
+            .map(|candidate| async move {
+                (candidate.source, candidate.decisive, candidate.answer.await)
+            })
+            .collect();
+    let mut best: Option<(Rank, Lyrics)> = None;
+    let mut failure = None;
+    while let Some((source, decisive, answer)) = answers.next().await {
+        if let Some(at) = waiting.iter().position(|held| *held == source) {
+            waiting.swap_remove(at);
+        }
+        let mut improved = false;
+        match answer {
+            Ok(Some(mut lyrics)) => {
+                let source = *lyrics.source.get_or_insert(source);
+                let rank = rank(&lyrics, source);
+                if best.as_ref().is_none_or(|(held, _)| rank < *held) {
+                    best = Some((rank, lyrics));
+                    improved = true;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::debug!("{} lyrics unavailable: {error:#}", source.name());
+                if decisive {
+                    failure = Some(error);
+                }
+            }
+        }
+        let Some((held, lyrics)) = &best else {
+            continue;
+        };
+        let settled =
+            answers.is_empty() || waiting.iter().all(|source| best_possible(*source) >= *held);
+        if settled {
+            break;
+        }
+        if improved && held.0 <= Quality::Lines {
+            sooner(lyrics);
+        }
+    }
+    match (best, failure) {
+        (Some((_, lyrics)), _) => Ok(Some(lyrics)),
+        (None, Some(error)) => Err(error),
+        (None, None) => Ok(None),
+    }
 }
 
 async fn fetch_from(
@@ -349,30 +772,23 @@ impl Record {
         if self.instrumental {
             return Some(Lyrics {
                 instrumental: true,
+                source: Some(Source::Lrclib),
                 ..Lyrics::default()
             });
         }
-        if let Some(synced) = self.synced() {
-            let lines = parse_lrc(synced);
-            if !lines.is_empty() {
-                return Some(Lyrics {
-                    lines,
-                    synced: true,
-                    instrumental: false,
-                });
-            }
+        if let Some(synced) = self.synced()
+            && let Some(lyrics) = Lyrics::timed(parse_lrc(synced), Source::Lrclib)
+        {
+            return Some(lyrics);
         }
         let plain = self.plain()?;
         Some(Lyrics {
             lines: plain
                 .lines()
-                .map(|line| Line {
-                    at_ms: None,
-                    text: line.trim_end().to_string(),
-                })
+                .map(|line| Line::at(None, line.trim_end()))
                 .collect(),
-            synced: false,
-            instrumental: false,
+            source: Some(Source::Lrclib),
+            ..Lyrics::default()
         })
     }
 }
@@ -651,25 +1067,17 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
     if text.trim().is_empty() {
         return None;
     }
-    let timed = parse_lrc(text);
-    if !timed.is_empty() {
-        return Some(Lyrics {
-            lines: timed,
-            synced: true,
-            instrumental: false,
-        });
+    if let Some(timed) = Lyrics::timed(parse_lrc(text), Source::LocalFile) {
+        return Some(timed);
     }
     Some(Lyrics {
         lines: text
             .trim()
             .lines()
-            .map(|line| Line {
-                at_ms: None,
-                text: line.trim_end().to_string(),
-            })
+            .map(|line| Line::at(None, line.trim_end()))
             .collect(),
-        synced: false,
-        instrumental: false,
+        source: Some(Source::LocalFile),
+        ..Lyrics::default()
     })
 }
 
@@ -677,7 +1085,9 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
 
 /// Parses `[mm:ss.xx]` lines. A line may open with several stamps when the
 /// same words repeat; tags such as `[ar:...]` carry no digits and are
-/// skipped. The result is sorted by time.
+/// skipped. Enhanced LRC also times each word with an inline `<mm:ss.xx>`;
+/// those stamps are absolute, so they count only on a line sung once. The
+/// result is sorted by time.
 pub fn parse_lrc(text: &str) -> Vec<Line> {
     let mut lines = Vec::new();
     for raw in text.lines() {
@@ -691,21 +1101,93 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
             continue;
         }
         let body = rest.trim();
+        if let [at_ms] = times[..]
+            && let Some(words) = inline_words(body)
+            && let Some(line) = Line::sung(Some(at_ms), None, words, Vec::new(), false)
+        {
+            lines.push(line);
+            continue;
+        }
+        let body = without_inline_stamps(body);
         for at_ms in times {
-            lines.push(Line {
-                at_ms: Some(at_ms),
-                text: body.to_string(),
-            });
+            lines.push(Line::at(Some(at_ms), body.clone()));
         }
     }
     lines.sort_by_key(|line| line.at_ms);
     lines
 }
 
-/// A timestamp at the head of `text`: its milliseconds and its length.
+/// The words of an enhanced LRC line, each from its `<mm:ss.xx>` to the
+/// next; a stamp with no words after it ends the word before. `None` for a
+/// line that does not open with a stamp.
+fn inline_words(body: &str) -> Option<Vec<Syllable>> {
+    let mut stamps: Vec<(u32, &str)> = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (at_ms, length) = inline_stamp(rest)?;
+        rest = &rest[length..];
+        let words_end = next_inline_stamp(rest);
+        stamps.push((at_ms, &rest[..words_end]));
+        rest = &rest[words_end..];
+    }
+    let words: Vec<Syllable> = stamps
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, text))| !text.is_empty())
+        .map(|(index, (start_ms, text))| Syllable {
+            start_ms: *start_ms,
+            end_ms: stamps
+                .get(index + 1)
+                .map_or(start_ms.saturating_add(OPEN_WORD), |(next, _)| *next),
+            text: (*text).to_string(),
+        })
+        .collect();
+    (!words.is_empty()).then_some(words)
+}
+
+/// Where the next inline stamp in `text` starts, or its end.
+fn next_inline_stamp(text: &str) -> usize {
+    text.match_indices('<')
+        .map(|(at, _)| at)
+        .find(|at| inline_stamp(&text[*at..]).is_some())
+        .unwrap_or(text.len())
+}
+
+/// `text` with its inline word stamps taken out.
+fn without_inline_stamps(text: &str) -> String {
+    if next_inline_stamp(text) == text.len() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let at = next_inline_stamp(rest);
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        match inline_stamp(rest) {
+            Some((_, length)) => rest = &rest[length..],
+            None => break,
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A `[mm:ss.xx]` timestamp at the head of `text`: its milliseconds and its
+/// length.
 fn leading_stamp(text: &str) -> Option<(u32, usize)> {
-    let inner = text.strip_prefix('[')?;
-    let close = inner.find(']')?;
+    stamp(text, '[', ']')
+}
+
+/// An enhanced LRC word stamp, `<mm:ss.xx>`, at the head of `text`.
+fn inline_stamp(text: &str) -> Option<(u32, usize)> {
+    stamp(text, '<', '>')
+}
+
+/// A timestamp between `open` and `close` at the head of `text`: its
+/// milliseconds and its length.
+fn stamp(text: &str, open: char, close: char) -> Option<(u32, usize)> {
+    let inner = text.strip_prefix(open)?;
+    let close = inner.find(close)?;
     let stamp = &inner[..close];
     let (minutes, seconds) = stamp.split_once(':')?;
     let (seconds, fraction) = match seconds.find(['.', ':']) {
@@ -773,8 +1255,9 @@ fn write_cache(path: &Path, found: &Option<Lyrics>) {
 mod tests {
     use super::*;
 
-    /// A local LRCLIB that gives each request, in turn, one of `answers`.
-    async fn lrclib(
+    /// A local lyrics service that gives each request, in turn, one of
+    /// `answers`, and in the end says which paths were asked for.
+    pub(super) async fn fake_server(
         answers: Vec<impl Into<String>>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -809,8 +1292,13 @@ mod tests {
     const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
     fn answer(body: &str) -> String {
+        reply("application/json", body)
+    }
+
+    /// A successful HTTP answer of `body`.
+    pub(super) fn reply(content_type: &str, body: &str) -> String {
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
     }
@@ -830,7 +1318,7 @@ mod tests {
             r#"[{"trackName":"Song","artistName":"Artist","duration":120,"syncedLyrics":"[00:01.00] A test line"}]"#,
         );
         let (api, server) =
-            lrclib(vec![UNAVAILABLE.to_owned(), UNAVAILABLE.to_owned(), found]).await;
+            fake_server(vec![UNAVAILABLE.to_owned(), UNAVAILABLE.to_owned(), found]).await;
         let http = crate::http::plain_builder().no_proxy().build().unwrap();
         let lyrics = lookup(&http, &api, &outage_query()).await.unwrap().unwrap();
         assert!(lyrics.synced);
@@ -841,7 +1329,7 @@ mod tests {
     #[tokio::test]
     async fn a_short_503_is_retried_before_search() {
         let found = answer(r#"{"plainLyrics":"A test line"}"#);
-        let (api, server) = lrclib(vec![UNAVAILABLE.to_owned(), found]).await;
+        let (api, server) = fake_server(vec![UNAVAILABLE.to_owned(), found]).await;
         let http = crate::http::plain_builder().no_proxy().build().unwrap();
         assert!(
             lookup(&http, &api, &outage_query())
@@ -854,7 +1342,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_search_after_a_failed_exact_lookup_is_not_a_cached_miss() {
-        let (api, server) = lrclib(vec![
+        let (api, server) = fake_server(vec![
             UNAVAILABLE.to_owned(),
             UNAVAILABLE.to_owned(),
             answer("[]"),
@@ -893,7 +1381,7 @@ mod tests {
                 .set_times(std::fs::FileTimes::new().set_modified(stale))
                 .unwrap();
             assert!(read_cache(&path).is_none());
-            let (api, server) = lrclib(vec![UNAVAILABLE; 4]).await;
+            let (api, server) = fake_server(vec![UNAVAILABLE; 4]).await;
             let result = fetch_from(&http, &api, &root, &outage_query()).await;
             if found.is_some() {
                 assert_eq!(result.unwrap().unwrap().lines[0].text, "A test line");
@@ -924,7 +1412,7 @@ mod tests {
             let response = format!(
                 "HTTP/1.1 503 Service Unavailable\r\nRetry-After: {wait}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
-            let (api, server) = lrclib(vec![response]).await;
+            let (api, server) = fake_server(vec![response]).await;
             let result =
                 tokio::time::timeout(Duration::from_secs(1), lookup(&http, &api, &outage_query()))
                     .await
@@ -937,7 +1425,7 @@ mod tests {
     #[tokio::test]
     async fn a_busy_lrclib_is_asked_again_when_it_says() {
         let found = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
-        let (api, server) = lrclib(vec![LIMITED, LIMITED, found]).await;
+        let (api, server) = fake_server(vec![LIMITED, LIMITED, found]).await;
         let http = crate::http::plain_builder().no_proxy().build().unwrap();
         let answer = get_from::<Vec<Record>>(&http, &api, "/search", &[]).await;
         assert!(matches!(answer, Ok(Some(records)) if records.is_empty()));
@@ -947,7 +1435,7 @@ mod tests {
     #[tokio::test]
     async fn a_lrclib_that_stays_busy_is_an_error() {
         let answers = vec![LIMITED; RATE_LIMIT_RETRIES as usize + 1];
-        let (api, server) = lrclib(answers).await;
+        let (api, server) = fake_server(answers).await;
         let http = crate::http::plain_builder().no_proxy().build().unwrap();
         let answer = get_from::<Vec<Record>>(&http, &api, "/search", &[]).await;
         let error = answer.expect_err("still limited");
@@ -1062,7 +1550,7 @@ mod tests {
         let lyrics = Lyrics {
             lines: parse_lrc("[00:05]a\n[00:10]b\n[00:15]c"),
             synced: true,
-            instrumental: false,
+            ..Lyrics::default()
         };
         assert_eq!(lyrics.active_line(0), None);
         assert_eq!(lyrics.active_line(5_000), Some(0));
@@ -1071,7 +1559,7 @@ mod tests {
         let plain = Lyrics {
             lines: vec![Line::default()],
             synced: false,
-            instrumental: false,
+            ..Lyrics::default()
         };
         assert_eq!(plain.active_line(5_000), None);
     }
@@ -1088,5 +1576,276 @@ mod tests {
         assert_eq!(plain.lines.len(), 1);
         let nothing = Record::default();
         assert!(nothing.lyrics().is_none());
+    }
+
+    fn syllable(start_ms: u32, end_ms: u32, text: &str) -> Syllable {
+        Syllable {
+            start_ms,
+            end_ms,
+            text: text.into(),
+        }
+    }
+
+    fn sung(start_ms: u32, end_ms: u32, text: &str) -> Line {
+        Line::sung(
+            None,
+            None,
+            vec![syllable(start_ms, end_ms, text)],
+            Vec::new(),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn enhanced_lrc_times_each_word_of_a_line_sung_once() {
+        let lines = parse_lrc(
+            "[00:01.00]<00:01.00>Hel<00:01.50>lo <00:02.00>world<00:03.00>\n[00:04.00]<00:04.00>Last\n[00:05.00][00:09.00]<00:05.00>Twice <00:05.50>over\n[00:07.00]Plain  words",
+        );
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(lines[0].syllables.len(), 3);
+        assert_eq!(lines[0].syllables[1].text, "lo ");
+        assert_eq!(lines[0].syllables[1].start_ms, 1_500);
+        assert_eq!(lines[0].syllables[2].end_ms, 3_000);
+        assert_eq!(lines[0].end_ms, Some(3_000));
+        assert_eq!(lines[1].syllables[0].end_ms, 4_000 + OPEN_WORD);
+        // Stamps are absolute, so a line sung twice keeps only its words.
+        assert_eq!(lines[2].text, "Twice over");
+        assert!(lines[2].syllables.is_empty());
+        assert_eq!(lines[3].text, "Plain  words");
+        assert_eq!(lines[4].at_ms, Some(9_000));
+        assert_eq!(lines[4].text, "Twice over");
+    }
+
+    #[test]
+    fn sung_lines_tidy_their_words() {
+        let line = Line::sung(
+            None,
+            None,
+            vec![
+                syllable(900, 800, " Hi"),
+                syllable(1_000, 1_200, " "),
+                syllable(1_200, 1_500, "there"),
+            ],
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(line.text, "Hi there");
+        assert_eq!(line.syllables.len(), 2);
+        assert_eq!(line.syllables[0].text, "Hi ");
+        assert_eq!(line.syllables[0].end_ms, 900);
+        assert_eq!(line.at_ms, Some(900));
+        assert_eq!(line.end_ms, Some(1_500));
+        // Backing vocals alone are what the line sings.
+        let backing = Line::sung(
+            Some(5_000),
+            None,
+            Vec::new(),
+            vec![syllable(5_100, 5_400, "(ooh)")],
+            false,
+        )
+        .unwrap();
+        assert_eq!(backing.text, "(ooh)");
+        assert!(backing.background.is_empty());
+        assert_eq!(backing.at_ms, Some(5_000));
+        assert!(Line::sung(None, None, vec![syllable(1, 2, "  ")], Vec::new(), false).is_none());
+    }
+
+    #[test]
+    fn lyrics_are_karaoke_only_when_every_sung_line_times_its_words() {
+        let karaoke = Lyrics::timed(
+            vec![sung(1_000, 2_000, "Word"), Line::at(Some(500), "")],
+            Source::NetEase,
+        )
+        .unwrap();
+        assert!(karaoke.synced && karaoke.karaoke);
+        assert_eq!(karaoke.lines[0].at_ms, Some(500), "sorted by time");
+        assert_eq!(karaoke.quality(), Quality::Karaoke);
+        let mixed = Lyrics::timed(
+            vec![
+                sung(1_000, 2_000, "Word"),
+                Line::at(Some(3_000), "Untimed words"),
+            ],
+            Source::Lrclib,
+        )
+        .unwrap();
+        assert_eq!(mixed.quality(), Quality::Lines);
+        let plain = Lyrics::timed(vec![Line::at(None, "Words")], Source::LocalFile).unwrap();
+        assert_eq!(plain.quality(), Quality::Plain);
+        assert!(Lyrics::timed(vec![Line::at(Some(1), "")], Source::Lrclib).is_none());
+    }
+
+    #[test]
+    fn a_duet_line_is_still_sung_while_the_other_voice_starts() {
+        let lyrics = Lyrics::timed(
+            vec![sung(1_000, 4_000, "Long"), sung(2_000, 3_000, "Over")],
+            Source::Amll,
+        )
+        .unwrap();
+        assert_eq!(lyrics.active_line(2_500), Some(1));
+        assert!(lyrics.still_sung(0, 2_500));
+        assert!(!lyrics.still_sung(0, 4_000));
+        assert!(!lyrics.still_sung(1, 500));
+    }
+
+    #[test]
+    fn spotify_syllable_synced_answers_follow_the_song() {
+        let json = serde_json::json!({
+            "lyrics": {
+                "syncType": "SYLLABLE_SYNCED",
+                "lines": [{ "startTimeMs": "1000", "words": "Hello" }]
+            }
+        });
+        let lyrics = from_spotify(&json).unwrap();
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.source, Some(Source::Spotify));
+        assert_eq!(lyrics.quality(), Quality::Lines);
+    }
+
+    #[test]
+    fn lyrics_cached_before_karaoke_still_read_and_new_fields_stay_out_when_empty() {
+        let old: Cached = serde_json::from_str(
+            r#"{"found":{"lines":[{"at_ms":1000,"text":"a"}],"synced":true,"instrumental":false}}"#,
+        )
+        .unwrap();
+        let found = old.found.unwrap();
+        assert_eq!(found.lines[0], Line::at(Some(1_000), "a"));
+        assert_eq!(found.source, None);
+        assert!(!found.karaoke);
+        let written = serde_json::to_string(&found).unwrap();
+        for field in [
+            "syllables",
+            "background",
+            "opposite",
+            "karaoke",
+            "source",
+            "credits",
+        ] {
+            assert!(!written.contains(field), "{field} in {written}");
+        }
+        let karaoke = Lyrics::timed(vec![sung(0, 1, "a")], Source::Amll).unwrap();
+        let again: Lyrics =
+            serde_json::from_str(&serde_json::to_string(&karaoke).unwrap()).unwrap();
+        assert_eq!(again, karaoke);
+    }
+
+    fn of_quality(quality: Quality) -> Lyrics {
+        match quality {
+            Quality::Karaoke => Lyrics::timed(vec![sung(0, 1, "a")], Source::Amll).unwrap(),
+            Quality::Lines => Lyrics::timed(vec![Line::at(Some(0), "a")], Source::Amll).unwrap(),
+            Quality::Plain => Lyrics {
+                lines: vec![Line::at(None, "a")],
+                ..Lyrics::default()
+            },
+            Quality::Instrumental => Lyrics {
+                instrumental: true,
+                ..Lyrics::default()
+            },
+        }
+    }
+
+    /// An answer from `source` that has no source of its own, as a cache
+    /// written before sources were recorded holds.
+    fn answering(source: Source, quality: Quality) -> Candidate<'static> {
+        let mut lyrics = of_quality(quality);
+        lyrics.source = None;
+        Candidate::new(source, async move { Ok(Some(lyrics)) })
+    }
+
+    /// The best of `candidates`, with nothing shown in the meantime.
+    async fn best(candidates: Vec<Candidate<'_>>) -> Result<Option<Lyrics>> {
+        best_of(candidates, |_| {}).await
+    }
+
+    #[tokio::test]
+    async fn the_best_quality_wins_then_the_most_trusted_source() {
+        let karaoke = best(vec![
+            answering(Source::Lrclib, Quality::Plain),
+            answering(Source::Spotify, Quality::Lines),
+            answering(Source::NetEase, Quality::Karaoke),
+            answering(Source::Amll, Quality::Instrumental),
+        ])
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(karaoke.source, Some(Source::NetEase));
+        assert!(karaoke.karaoke);
+        let lines = best(vec![
+            answering(Source::Lrclib, Quality::Lines),
+            answering(Source::NetEase, Quality::Lines),
+            answering(Source::Spotify, Quality::Lines),
+        ])
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(lines.source, Some(Source::Spotify));
+        let hand_timed = best(vec![
+            answering(Source::NetEase, Quality::Karaoke),
+            answering(Source::Amll, Quality::Karaoke),
+        ])
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(hand_timed.source, Some(Source::Amll));
+    }
+
+    #[tokio::test]
+    async fn sources_that_could_not_do_better_are_not_waited_for() {
+        let never = Candidate::new(Source::Lrclib, std::future::pending());
+        let found = tokio::time::timeout(
+            Duration::from_secs(5),
+            best(vec![answering(Source::Amll, Quality::Karaoke), never]),
+        )
+        .await
+        .expect("LRCLIB cannot beat hand-timed words")
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.source, Some(Source::Amll));
+    }
+
+    #[tokio::test]
+    async fn timed_lines_show_while_a_source_that_times_words_is_awaited() {
+        let later = Candidate::new(Source::NetEase, async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(Some(of_quality(Quality::Karaoke)))
+        });
+        let mut shown = Vec::new();
+        let found = best_of(
+            vec![
+                answering(Source::Lrclib, Quality::Plain),
+                answering(Source::Spotify, Quality::Lines),
+                later,
+            ],
+            |lyrics| shown.push(lyrics.source),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(found.karaoke, "the wait was for words timed one by one");
+        assert_eq!(
+            shown,
+            [Some(Source::Spotify)],
+            "plain words are not shown first"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_decisive_failure_shows_and_only_when_nothing_is_found() {
+        let failing = || {
+            Candidate::new(Source::Lrclib, async {
+                Err(anyhow::anyhow!("LRCLIB is down"))
+            })
+        };
+        let nothing = || Candidate::new(Source::NetEase, async { Ok(None) });
+        assert!(best(vec![failing().decisive(), nothing()]).await.is_err());
+        assert!(best(vec![failing(), nothing()]).await.unwrap().is_none());
+        let found = best(vec![
+            failing().decisive(),
+            answering(Source::NetEase, Quality::Lines),
+        ])
+        .await
+        .unwrap();
+        assert!(found.is_some());
     }
 }

@@ -480,9 +480,17 @@ pub async fn download(
         let mut command = tokio::process::Command::new(stage.join(executable()));
         command.arg("--version").kill_on_drop(true);
         #[cfg(windows)] command.creation_flags(0x08000000);
-        let output = tokio::time::timeout(Duration::from_secs(10), command.output()).await??;
-        ensure!(output.status.success(), "Downloaded Soloist could not run on this computer");
-        let (version, built) = parse_version(std::str::from_utf8(&output.stdout)?, now())?;
+        #[cfg(not(windows))]
+        let (status, stdout) = {
+            let output = tokio::time::timeout(Duration::from_secs(10), command.output()).await??;
+            (output.status, output.stdout)
+        };
+        // Tokio's child pipes can end the whole process on Windows: see
+        // `synchronous` in the parent module.
+        #[cfg(windows)]
+        let (status, stdout) = tokio::time::timeout(Duration::from_secs(10), super::synchronous::printed(command)).await??;
+        ensure!(status.success(), "Downloaded Soloist could not run on this computer");
+        let (version, built) = parse_version(std::str::from_utf8(&stdout)?, now())?;
         let digest = format!("{:x}", Sha256::digest(tokio::fs::read(stage.join(executable())).await?));
         let build = Build { version, built, checked: now(), digest };
         let destination = root.join(&build.digest);

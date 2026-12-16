@@ -1345,6 +1345,9 @@ pub enum Action {
     OpenUrl(String),
     /// Read page metadata after drawing, with the existing per-URI retry guard.
     RequestPlayCounts(String),
+    /// Look up what critics and listeners made of the album with this URI,
+    /// once, and again a minute after a failed look.
+    RequestAlbumRatings(String),
     SetPrereleaseSaved {
         uri: String,
         saved: bool,
@@ -1385,6 +1388,9 @@ pub enum Action {
     /// The listener closed the banner saying Spotify refused a song's
     /// audio key.
     CloseAudioKeyBanner,
+    /// The listener closed the note that play counts wait for Spotifast's
+    /// own Spotify connection while Soloist plays.
+    ClosePlaysNote,
     /// Opens the device picker, to play on a device that fetches its own
     /// audio. Unlike [`Action::ToggleDevicesPopup`] it never closes it.
     PlayOnAnotherDevice,

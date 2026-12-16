@@ -356,6 +356,10 @@ pub struct Settings {
     /// When the "Spotify is being slow" banner last appeared and how often
     /// the listener closed it. Kept by the app, not chosen in Settings.
     pub slow_app_banner: SlowAppBanner,
+    /// The listener closed the note that play counts wait for Spotifast's
+    /// own Spotify connection while Soloist plays. Kept by the app, not
+    /// chosen in Settings.
+    pub plays_note_closed: bool,
     /// Local playback has been authorized at least once on this machine, so
     /// the app can resume it silently instead of prompting.
     pub playback_authorized: bool,
@@ -543,6 +547,7 @@ impl Default for Settings {
             personal_app_nudge_at: None,
             personal_app_intro_seen: false,
             slow_app_banner: SlowAppBanner::default(),
+            plays_note_closed: false,
             playback_authorized: false,
             keep_playing_in_background: true,
             tray_icon: TrayIcon::Colour,

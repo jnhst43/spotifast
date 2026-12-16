@@ -112,7 +112,32 @@ fn related_artist_headers(body: &serde_json::Value) -> Result<Vec<Artist>, Failu
 }
 
 /// Popular tracks in the playback account's market, retaining Spotify's ranking.
-pub async fn artist_top_tracks(session: &Session, id: &str) -> Result<Vec<Track>, Failure> {
+/// The artist's metadata ranks them for only some markets; for any other,
+/// the artist page's own overview, which Spotify's clients show, ranks them
+/// for the account's market. Since February 2026 the Web API no longer
+/// answers a personal app for them, so the session is asked both ways
+/// before the Web API gets its turn.
+pub async fn artist_top_tracks(
+    session: &Session,
+    web: Option<&crate::api::ApiClient>,
+    id: &str,
+) -> Result<Vec<Track>, Failure> {
+    let unranked = match ranked_in_metadata(session, id).await {
+        Err(Failure::Retry(error)) => error,
+        answer => return answer,
+    };
+    let Some(web) = web else {
+        return Err(Failure::Retry(unranked));
+    };
+    ranked_in_overview(session, web, id).await.map_err(|error| {
+        log::debug!("artist overview has no popular tracks either: {error:?}");
+        Failure::Retry(unranked)
+    })
+}
+
+/// Popular tracks as the artist's metadata ranks them for the account's
+/// market or worldwide.
+async fn ranked_in_metadata(session: &Session, id: &str) -> Result<Vec<Track>, Failure> {
     use librespot_metadata::Metadata as _;
     let uri = SpotifyUri::Artist {
         id: SpotifyId::from_base62(id)?,
@@ -125,6 +150,49 @@ pub async fn artist_top_tracks(session: &Session, id: &str) -> Result<Vec<Track>
     })?;
     let found = metadata(session, uris.iter()).await?;
     resolved_artist_top_tracks(&uris, &found)
+}
+
+/// Popular tracks as the artist page's overview ranks them, with their
+/// details from the session's metadata.
+async fn ranked_in_overview(
+    session: &Session,
+    web: &crate::api::ApiClient,
+    id: &str,
+) -> Result<Vec<Track>, Failure> {
+    let login = session.login5().auth_token().await?;
+    let client_token = session.spclient().client_token().await?;
+    let body = artist_overview(
+        web,
+        &login.access_token,
+        &client_token,
+        &format!("spotify:artist:{id}"),
+    )
+    .await
+    .map_err(Failure::Retry)?;
+    let uris = overview_top_track_uris(&body).ok_or_else(|| {
+        Failure::Retry(anyhow::anyhow!(
+            "Spotify's artist overview has no popular songs"
+        ))
+    })?;
+    let found = metadata(session, uris.iter()).await?;
+    resolved_artist_top_tracks(&uris, &found)
+}
+
+/// The songs an artist overview ranks as popular, in its order, the first
+/// ten. `None` when the answer holds no ranking at all.
+fn overview_top_track_uris(body: &serde_json::Value) -> Option<Vec<SpotifyUri>> {
+    let items = body
+        .pointer("/data/artistUnion/discography/topTracks/items")?
+        .as_array()?;
+    Some(
+        items
+            .iter()
+            .filter_map(|item| item.pointer("/track/uri")?.as_str())
+            .filter_map(|uri| SpotifyUri::from_uri(uri).ok())
+            .filter(|uri| matches!(uri, SpotifyUri::Track { .. }))
+            .take(10)
+            .collect(),
+    )
 }
 
 /// Keep a genuinely empty ranking, but retry another source if no ranked song resolved.
@@ -433,22 +501,7 @@ pub async fn page_metadata(
             }
         }
         Some("artist") => {
-            let query = serde_json::json!({
-                "operationName": "queryArtistOverview",
-                "variables": {"uri": uri, "locale": "", "includePrerelease": true},
-                "extensions": {
-                    "persistedQuery": {"version": 1, "sha256Hash": ARTIST_OVERVIEW_HASH}
-                }
-            });
-            let body = web
-                .partner_request(&login.access_token, &client_token, &query)
-                .await?;
-            anyhow::ensure!(
-                body.get("errors").is_none_or(
-                    |errors| errors.is_null() || errors.as_array().is_some_and(Vec::is_empty)
-                ),
-                "Spotify could not return this artist overview"
-            );
+            let body = artist_overview(web, &login.access_token, &client_token, uri).await?;
             upcoming = upcoming_release(
                 body.pointer("/data/artistUnion")
                     .ok_or_else(|| anyhow::anyhow!("missing artist overview"))?,
@@ -467,6 +520,30 @@ pub async fn page_metadata(
         play_counts: counts,
         upcoming,
     })
+}
+
+/// Spotify's overview of the artist page `uri`: popular songs with their
+/// play counts, monthly listeners and an upcoming release.
+async fn artist_overview(
+    web: &crate::api::ApiClient,
+    bearer: &str,
+    client_token: &str,
+    uri: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let query = serde_json::json!({
+        "operationName": "queryArtistOverview",
+        "variables": {"uri": uri, "locale": "", "includePrerelease": true},
+        "extensions": {
+            "persistedQuery": {"version": 1, "sha256Hash": ARTIST_OVERVIEW_HASH}
+        }
+    });
+    let body = web.partner_request(bearer, client_token, &query).await?;
+    anyhow::ensure!(
+        body.get("errors")
+            .is_none_or(|errors| errors.is_null() || errors.as_array().is_some_and(Vec::is_empty)),
+        "Spotify could not return this artist overview"
+    );
+    Ok(body)
 }
 
 /// An artist's upcoming release. One this app cannot read is logged and left
@@ -2355,6 +2432,35 @@ mod tests {
             artist_top_track_uris(&empty_market, "US"),
             Some(Vec::new()),
             "a known empty ranking is successful"
+        );
+    }
+
+    /// The overview's ranking stands in where the metadata has none for the
+    /// market: its tracks in order, the first ten, nothing that is not one.
+    #[test]
+    fn the_artist_overview_ranks_popular_songs_for_the_account_market() {
+        let mut items: Vec<serde_json::Value> = (1..=12)
+            .map(|n| serde_json::json!({"track": {"uri": format!("spotify:track:{n:022}")}}))
+            .collect();
+        items.insert(
+            1,
+            serde_json::json!({"track": {"uri": "spotify:episode:0000000000000000000001"}}),
+        );
+        items.insert(2, serde_json::json!({"track": {}}));
+        let body = serde_json::json!({
+            "data": {"artistUnion": {"discography": {"topTracks": {"items": items}}}}
+        });
+        let ranked = overview_top_track_uris(&body).unwrap();
+        assert_eq!(ranked.len(), 10);
+        assert_eq!(ranked[0].to_uri(), format!("spotify:track:{:022}", 1));
+        assert_eq!(ranked[1].to_uri(), format!("spotify:track:{:022}", 2));
+        let empty = serde_json::json!({
+            "data": {"artistUnion": {"discography": {"topTracks": {"items": []}}}}
+        });
+        assert_eq!(overview_top_track_uris(&empty), Some(Vec::new()));
+        assert_eq!(
+            overview_top_track_uris(&serde_json::json!({"data": {}})),
+            None
         );
     }
 

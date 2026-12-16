@@ -1261,6 +1261,32 @@ impl ApiClient {
             .map(|top| top.tracks)
     }
 
+    /// The artist's own songs in the order search ranks them, at most ten.
+    /// Since February 2026 Spotify refuses a personal app an artist's
+    /// popular tracks; search, which it still answers, ranks an artist's
+    /// songs much as Spotify's own Popular list does.
+    pub async fn artist_songs_by_search(&self, id: &str) -> Result<Vec<Track>> {
+        let artist = self.artist(id).await?;
+        // The name goes in quotes, which a quote in it would end.
+        let name = artist.name.replace('"', "");
+        let found = self
+            .search(&format!("artist:\"{}\"", name.trim()), &["track"])
+            .await?;
+        Ok(found
+            .tracks
+            .map(|page| page.items)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|track| {
+                track
+                    .artists
+                    .iter()
+                    .any(|artist| artist.id.as_deref() == Some(id))
+            })
+            .take(10)
+            .collect())
+    }
+
     pub async fn artist_albums(
         &self,
         id: &str,
@@ -1751,6 +1777,62 @@ mod tests {
             assert_eq!(result.is_ok(), started, "{replies:?}: {result:?}");
             assert_eq!(server.await.unwrap(), expected, "{replies:?}");
         }
+    }
+
+    /// Search stands in for an artist's popular tracks with the artist's own
+    /// songs in its order; songs of other artists it finds are left out.
+    #[tokio::test]
+    async fn search_stands_in_for_popular_tracks_with_the_artists_own_songs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let replies = [
+                r#"{"id":"a1","name":"Big \"Band\""}"#,
+                r#"{"tracks":{"items":[
+                    {"id":"t1","name":"One","uri":"spotify:track:t1",
+                     "artists":[{"id":"a1","name":"Big Band"}]},
+                    {"id":"t2","name":"Cover","uri":"spotify:track:t2",
+                     "artists":[{"id":"x","name":"Other"}]},
+                    {"id":"t3","name":"Two","uri":"spotify:track:t3",
+                     "artists":[{"id":"x","name":"Other"},{"id":"a1","name":"Big Band"}]}
+                ],"total":3,"limit":20,"offset":0}}"#,
+            ];
+            let mut targets = Vec::new();
+            for body in replies {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                targets.push(head.split(' ').nth(1).unwrap().to_string());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            targets
+        });
+        let client = client_with_token(Some(format!("http://{address}")), "test-only");
+        let songs = client.artist_songs_by_search("a1").await.unwrap();
+        let uris: Vec<_> = songs.iter().map(|song| song.uri.as_str()).collect();
+        assert_eq!(uris, ["spotify:track:t1", "spotify:track:t3"]);
+        let targets = server.await.unwrap();
+        assert_eq!(targets[0], "/artists/a1");
+        let search = &targets[1];
+        assert!(search.starts_with("/search?"), "{search}");
+        assert!(
+            search.contains("q=artist%3A%22Big+Band%22")
+                || search.contains("q=artist%3A%22Big%20Band%22"),
+            "{search}"
+        );
+        assert!(search.contains("type=track"), "{search}");
     }
 
     fn client_with_token(base_url: Option<String>, access_token: &str) -> ApiClient {
