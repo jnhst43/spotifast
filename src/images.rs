@@ -880,11 +880,12 @@ fn art_buckets(decoded: &image::DynamicImage) -> Option<Vec<(u64, [u8; 3])>> {
 }
 
 /// Blur applied to the full-window lyrics backdrop.
-const LYRICS_BLUR: f32 = 9.0;
+const LYRICS_BLUR: f32 = 11.0;
 
-/// How much more colourful the lyrics backdrop is than its art, so the
-/// colours still show under the black that keeps white words readable.
-const LYRICS_SATURATION: f32 = 1.45;
+/// How much more colourful the lyrics backdrop is than its art: as vivid as
+/// Spicy Lyrics' backdrop, so the colours still glow under the black that
+/// keeps white words readable.
+const LYRICS_SATURATION: f32 = 2.4;
 
 /// `image` with its colours pushed `amount` times further from grey.
 fn vivid(mut image: egui::ColorImage, amount: f32) -> egui::ColorImage {
@@ -920,6 +921,8 @@ pub struct LyricsBackdrop {
     texture: Option<egui::TextureHandle>,
     /// Whether `texture` has no see-through pixel.
     opaque: bool,
+    /// How light `texture` is on average, from 0 to 1.
+    light: f32,
 }
 
 /// How long a backdrop whose artwork failed to download waits to ask again.
@@ -945,6 +948,7 @@ impl LyricsBackdrop {
                 uri: uri.map(str::to_owned),
                 texture: self.texture.take().filter(|_| uri.is_some()),
                 opaque: self.opaque,
+                light: self.light,
                 ..Default::default()
             };
         }
@@ -977,9 +981,12 @@ impl LyricsBackdrop {
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
                 Ok(Ok(image)) => {
+                    // A dark cover is lit up, so its colours glow too.
+                    let image = image.map(lit_up);
                     self.opaque = image
                         .as_ref()
                         .is_some_and(|image| image.pixels().iter().all(|pixel| pixel.a() == 255));
+                    self.light = image.as_ref().map_or(0.0, mean_light);
                     self.texture = image.map(|image| {
                         ctx.load_texture("lyrics-backdrop", image, egui::TextureOptions::LINEAR)
                     });
@@ -1003,6 +1010,51 @@ impl LyricsBackdrop {
     pub fn is_opaque(&self) -> bool {
         self.opaque
     }
+
+    /// How light the backdrop last handed out is on average, from 0 to 1,
+    /// so that the black over it can keep white words readable without
+    /// dimming a dark one more than it needs.
+    pub fn light(&self) -> f32 {
+        self.light
+    }
+}
+
+/// How light the lyrics backdrop is at least, on average, from 0 to 1: a
+/// dark cover is lit up to it, so its colours still glow behind the words,
+/// as Spicy Lyrics' do.
+const BACKDROP_LEAST_LIGHT: f32 = 0.3;
+/// The most a dark cover is lit up, so that a black one stays dark.
+const BACKDROP_MOST_LIGHT_UP: f32 = 2.5;
+
+/// `image` lit up as `BACKDROP_LEAST_LIGHT` says.
+fn lit_up(mut image: egui::ColorImage) -> egui::ColorImage {
+    let gain =
+        (BACKDROP_LEAST_LIGHT / mean_light(&image).max(0.01)).clamp(1.0, BACKDROP_MOST_LIGHT_UP);
+    if gain > 1.0 {
+        for pixel in image.pixels_mut() {
+            let [r, g, b, a] = pixel.to_srgba_unmultiplied();
+            let up = |channel: u8| (f32::from(channel) * gain).round().min(255.0) as u8;
+            *pixel = egui::Color32::from_rgba_unmultiplied(up(r), up(g), up(b), a);
+        }
+    }
+    image
+}
+
+/// How light `image` is on average, from 0 for black to 1 for white, its
+/// colours weighed as the eye weighs them.
+fn mean_light(image: &egui::ColorImage) -> f32 {
+    let pixels = image.pixels();
+    if pixels.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = pixels
+        .iter()
+        .map(|pixel| {
+            let [r, g, b, _] = pixel.to_srgba_unmultiplied();
+            (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0
+        })
+        .sum();
+    sum / pixels.len() as f32
 }
 
 /// Softened artwork for covers that are still loading, one entry per URL.
@@ -3189,5 +3241,25 @@ mod tests {
         loader.forget_all();
         assert!(loader.inner.entries.lock().expect("lock").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod backdrop_light_tests {
+    use super::*;
+
+    /// A dark cover is lit up for the backdrop, as far as it may be, and a
+    /// light one is left as it is.
+    #[test]
+    fn a_dark_cover_is_lit_up_behind_the_words() {
+        let grey = |level: u8| egui::ColorImage::filled([4, 4], egui::Color32::from_gray(level));
+        let dark = mean_light(&lit_up(grey(30)));
+        assert!((dark - BACKDROP_LEAST_LIGHT).abs() < 0.01, "{dark}");
+        assert!(
+            mean_light(&lit_up(grey(5))) < 0.06,
+            "a black cover stays dark"
+        );
+        let light = grey(200);
+        assert_eq!(lit_up(light.clone()).pixels(), light.pixels());
     }
 }

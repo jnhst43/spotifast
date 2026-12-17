@@ -237,6 +237,8 @@ hmac = "0.12"
 pbkdf2 = "0.12"
 aes = "0.8"
 ctr = "0.9"
+openh264 = "0.9.10"
+mp4 = "0.14.0"
 
 [target.'cfg(unix)'.dependencies]
 # Tells a Soloist that has fully exited from one still dying (`soloist/mod.rs`).

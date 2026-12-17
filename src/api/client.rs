@@ -600,14 +600,21 @@ impl ApiClient {
                 continue;
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
-                let wait = response
+                let told = response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map_or(Duration::from_secs(1), Duration::from_secs);
+                    .and_then(|value| value.parse::<u64>().ok());
+                let wait = told.map_or(Duration::from_secs(1), Duration::from_secs);
                 let text = response.text().await.unwrap_or_default();
                 if is_quota_exhausted(&text) {
+                    // Spotify says how long the quota stays spent; the log
+                    // keeps it so a listener can tell when to try again.
+                    log::warn!(
+                        "Spotify quota exhausted source={} retry_after_s={}",
+                        self.source,
+                        told.map_or_else(|| "none".to_string(), |seconds| seconds.to_string())
+                    );
                     return Err(ApiError::QuotaExhausted);
                 }
                 // A rejected queue append is safe to retry. Keep its place

@@ -2001,8 +2001,20 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             }
             // Full-screen lyrics drawn in the window as it is, for shots at
             // a chosen size, which a real full screen would override.
-            "lyrics-fullscreen-view" | "lyrics-fullscreen-instrumental" => {
+            "lyrics-fullscreen-view" | "lyrics-fullscreen-instrumental" | "lyrics-canvas-view" => {
                 app.lyrics_uri = app.now_playing().map(|now| now.uri);
+                // A made-up Canvas plays behind the words.
+                if surface == "lyrics-canvas-view"
+                    && let Some(uri) = app.lyrics_uri.clone()
+                {
+                    match crate::canvas::demo_video() {
+                        Ok(video) => {
+                            app.canvases
+                                .insert(uri, Loadable::Loaded(Some(video.into())));
+                        }
+                        Err(error) => log::warn!("no demo Canvas: {error:#}"),
+                    }
+                }
                 let mut lyrics = sample_lyrics();
                 lyrics.instrumental = surface == "lyrics-fullscreen-instrumental";
                 app.lyrics = Loadable::Loaded(Some(lyrics));
@@ -7181,7 +7193,8 @@ mod tests {
         };
         draw(&mut app, vec![]);
         // The margin at the bar's left edge, beside the cover.
-        let empty = egui::pos2(6.0, 796.0);
+        // Empty space on the floating card, left of the cover.
+        let empty = egui::pos2(16.0, 784.0);
         draw(&mut app, pointer_click(empty, egui::PointerButton::Primary));
         assert!(
             app.actions
@@ -7255,7 +7268,8 @@ mod tests {
         let tip = "Click to change the visualizer";
 
         // #given the tooltip shown over the empty margin beside the cover
-        let empty = egui::pos2(6.0, 796.0);
+        // Empty space on the floating card, left of the cover.
+        let empty = egui::pos2(16.0, 784.0);
         for _ in 0..3 {
             draw(&mut app, empty);
         }
@@ -7273,8 +7287,9 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// Hovering the player bar's play button with a custom dark theme fills
-    /// it in the theme's text colour, never a hard-coded white (#1426).
+    /// Hovering the player bar's play button with a custom dark theme draws
+    /// its sign in the theme's own hover colour, never a hard-coded white
+    /// (#1426).
     #[cfg(feature = "demo")]
     #[test]
     fn the_play_buttons_hover_follows_a_custom_theme() {
@@ -7302,14 +7317,23 @@ mod tests {
                 |ui| crate::ui::player_bar::show(app, ui),
             );
             output.textures_delta.clear();
-            // The play disc is the bar's only circle this large.
-            fn discs(shape: &egui::epaint::Shape, found: &mut Vec<egui::Color32>) {
+            // The tints of the pictures drawn where the pointer is: the
+            // play button's sign.
+            fn signs(shape: &egui::epaint::Shape, at: egui::Pos2, found: &mut Vec<egui::Color32>) {
                 match shape {
-                    egui::epaint::Shape::Circle(circle) if circle.radius > 17.0 => {
-                        found.push(circle.fill);
+                    egui::epaint::Shape::Rect(rect)
+                        if rect.brush.is_some() && rect.rect.contains(at) =>
+                    {
+                        found.push(rect.fill);
+                    }
+                    egui::epaint::Shape::Mesh(mesh)
+                        if mesh.texture_id != egui::TextureId::default()
+                            && mesh.calc_bounds().contains(at) =>
+                    {
+                        found.extend(mesh.vertices.first().map(|vertex| vertex.color));
                     }
                     egui::epaint::Shape::Vec(shapes) => {
-                        shapes.iter().for_each(|shape| discs(shape, found));
+                        shapes.iter().for_each(|shape| signs(shape, at, found));
                     }
                     _ => {}
                 }
@@ -7318,7 +7342,7 @@ mod tests {
             output
                 .shapes
                 .iter()
-                .for_each(|clipped| discs(&clipped.shape, &mut found));
+                .for_each(|clipped| signs(&clipped.shape, pos, &mut found));
             found
         };
 
@@ -7329,9 +7353,9 @@ mod tests {
         }
         let fills = draw(&mut app, play);
 
-        // #then the disc grows in the theme's own hover, not white
-        assert_eq!(fills, vec![app.palette.text_hover()]);
-        assert_ne!(fills[0], egui::Color32::WHITE);
+        // #then the sign takes the theme's own hover, not white
+        assert!(fills.contains(&app.palette.text_hover()), "{fills:?}");
+        assert!(!fills.contains(&egui::Color32::WHITE), "{fills:?}");
         app.backend.shutdown();
     }
 
@@ -9660,15 +9684,17 @@ mod tests {
         }
     }
 
-    /// The line being sung sits high in the lyrics, a fifth of the way
-    /// down, in the panel and in full screen, so the lines to come fill
-    /// the view.
+    /// The line being sung sits high in the panel, a fifth of the way down,
+    /// so the lines to come fill it, and in full screen a little above the
+    /// middle, as Spicy Lyrics has it.
     #[test]
     fn the_sung_line_sits_high_in_the_lyrics() {
         for fullscreen in [false, true] {
             let (ctx, mut app) = accessible_app(&format!("sung-line-{fullscreen}"));
             app.show_lyrics_panel = true;
-            app.lyrics_fullscreen = Some(fullscreen);
+            // The flag inside says whether the window was in full screen
+            // before; either way the lyrics fill it.
+            app.lyrics_fullscreen = fullscreen.then_some(false);
             app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
             app.lyrics_following = true;
             let remote = app.remote.as_mut().unwrap();
@@ -9698,10 +9724,87 @@ mod tests {
                 });
             }
             let centre = centre.expect("the sung line is drawn");
+            let wanted = if fullscreen {
+                280.0..400.0
+            } else {
+                // High in the words, under the cover.
+                340.0..520.0
+            };
             assert!(
-                (60.0..320.0).contains(&centre),
+                wanted.contains(&centre),
                 "fullscreen {fullscreen}: the sung line is at {centre} of 800"
             );
+            app.backend.shutdown();
+        }
+    }
+
+    /// Lyrics follow the song from line to line: as each line starts, the
+    /// view scrolls it to where the sung line sits, in the panel and in full
+    /// screen, whether the song plays or was moved by hand.
+    #[test]
+    fn the_lyrics_follow_the_song_from_line_to_line() {
+        for fullscreen in [false, true] {
+            let (ctx, mut app) = accessible_app(&format!("follow-lines-{fullscreen}"));
+            app.show_lyrics_panel = true;
+            app.lyrics_fullscreen = fullscreen.then_some(false);
+            app.lyrics_uri = app.now_playing().map(|now| now.uri);
+            app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+            app.lyrics_following = true;
+            let wanted = if fullscreen {
+                280.0..400.0
+            } else {
+                340.0..520.0
+            };
+            let mut frame = 0u32;
+            for (position, line) in [
+                (106_000, "Somewhere past the county line"),
+                (112_000, "The stars come out to see us through"),
+                (125_000, "And there's nowhere I would rather be"),
+            ] {
+                let remote = app.remote.as_mut().unwrap();
+                remote.state.is_playing = false;
+                remote.state.progress_ms = Some(position);
+                let mut centre = None;
+                for _ in 0..60 {
+                    frame += 1;
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            time: Some(f64::from(frame) / 30.0),
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(1280.0, 800.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| app.frame_ui(ui),
+                    );
+                    output.textures_delta.clear();
+                    // The same words come twice; the one being sung is the
+                    // one nearest where a sung line sits.
+                    centre = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == line => {
+                                Some(text.pos.y + text.galley.size().y / 2.0)
+                            }
+                            _ => None,
+                        })
+                        .min_by(|a, b| {
+                            let mid = (wanted.start + wanted.end) / 2.0;
+                            (a - mid).abs().total_cmp(&(b - mid).abs())
+                        });
+                }
+                let centre = centre.expect("the sung line is drawn");
+                assert!(
+                    wanted.contains(&centre),
+                    "fullscreen {fullscreen}: {line} is at {centre} of 800"
+                );
+                assert!(
+                    app.lyrics_following,
+                    "fullscreen {fullscreen}: still following"
+                );
+            }
             app.backend.shutdown();
         }
     }
@@ -9865,11 +9968,13 @@ mod tests {
                                 && text.galley.job.text
                                     == "Streetlights blinking down the river road"
                             {
-                                // Words timed one by one are painted over in
-                                // white as they are sung, the part sung
-                                // first.
-                                sung = text.override_text_color.or_else(|| {
-                                    text.galley.job.sections.first().map(|s| s.format.color)
+                                // Words timed one by one are coloured white
+                                // letter by letter as they are sung, the
+                                // first letter first.
+                                sung = text.galley.rows.first().and_then(|row| {
+                                    let glyph = row.glyphs.first()?;
+                                    let vertices = &row.visuals.mesh.vertices;
+                                    Some(vertices.get(glyph.first_vertex as usize)?.color)
                                 });
                                 Some(text.galley.rows.len())
                             } else {
@@ -13992,6 +14097,13 @@ mod tests {
                             if rect.brush.is_some() && rect.rect.contains(centre) =>
                         {
                             Some(rect.fill)
+                        }
+                        // The player bar's check sits on a disc that shows
+                        // the song saved.
+                        egui::Shape::Circle(circle)
+                            if circle.center.distance(centre) <= circle.radius =>
+                        {
+                            Some(circle.fill)
                         }
                         _ => None,
                     })

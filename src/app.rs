@@ -772,6 +772,10 @@ pub struct App {
     /// dropped.
     friends_generation: u64,
     pub lyrics_fullscreen: Option<bool>,
+    /// The Canvas video of the song looked up last, by its URI: an MP4 file.
+    pub canvases: HashMap<String, Loadable<Option<std::sync::Arc<[u8]>>>>,
+    /// The Canvas playing behind full screen lyrics.
+    pub canvas_player: Option<crate::canvas::Player>,
     pub lyrics_fullscreen_seen: bool,
     lyrics_fullscreen_restoring: Option<bool>,
     lyrics_restore_maximized: bool,
@@ -1535,6 +1539,8 @@ impl App {
             friends_fetched_at: None,
             friends_generation: 0,
             lyrics_fullscreen: None,
+            canvases: HashMap::new(),
+            canvas_player: None,
             lyrics_fullscreen_seen: false,
             lyrics_fullscreen_restoring: None,
             lyrics_restore_maximized: false,
@@ -1705,6 +1711,10 @@ impl App {
         ctx.add_image_loader(std::sync::Arc::new(self.backend.art().scaler()));
         // The covers the last window's egui held are gone with it.
         self.backend.art().forget_textures();
+        // So did the Canvas's frames and the lyrics backdrop: both start
+        // again here, rather than draw textures that are gone.
+        self.canvas_player = None;
+        self.lyrics_backdrop = Default::default();
         ctx.set_theme(self.theme_preference());
         self.applied_dark = None;
         self.forget_skin_textures();
@@ -3268,7 +3278,11 @@ impl App {
                 Event::Lyrics { uri, result } => {
                     if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
                         self.lyrics = match result {
-                            Ok(found) => Loadable::Loaded(found),
+                            // Lines timed only as a whole fill word by word
+                            // too, from timing estimated here.
+                            Ok(found) => Loadable::Loaded(
+                                found.map(crate::lyrics::Lyrics::with_estimated_words),
+                            ),
                             Err(error) => self.lyrics_failed(error, Instant::now()),
                         };
                     }
@@ -3330,6 +3344,16 @@ impl App {
                     generation,
                     result,
                 } => self.receive_play_counts(uri, generation, result),
+                Event::Canvas { uri, result } => {
+                    let read = match result {
+                        Ok(video) => Loadable::Loaded(video),
+                        Err(error) => Loadable::Failed(error),
+                    };
+                    // A song played on since keeps its own.
+                    if self.canvases.contains_key(&uri) {
+                        self.canvases.insert(uri, read);
+                    }
+                }
                 Event::AlbumRatings { uri, result } => {
                     let read = match result {
                         Ok(ratings) => RatingsRead::Answered(std::sync::Arc::new(ratings)),
@@ -8435,6 +8459,19 @@ impl App {
             self.backend.send(Command::UserNames(due));
         }
         next
+    }
+
+    /// Looks up the Canvas of the song `uri` once, while online. Only the
+    /// last song's is kept: a video is a few megabytes.
+    pub fn request_canvas(&mut self, uri: &str) {
+        if self.network_reachable
+            && uri.starts_with("spotify:track:")
+            && !self.canvases.contains_key(uri)
+        {
+            self.canvases.clear();
+            self.canvases.insert(uri.to_string(), Loadable::Loading);
+            self.backend.send(Command::Canvas(uri.to_string()));
+        }
     }
 
     /// Looks up the ratings of the album `uri` once, and again on a visit a
@@ -17525,7 +17562,7 @@ mod tests {
                     .rect
                     .center()
             } else {
-                egui::pos2(1120.0, 100.0)
+                egui::pos2(1120.0, 520.0)
             };
             let press = |button, pressed| egui::Event::PointerButton {
                 pos: anchor,
@@ -30111,6 +30148,89 @@ mod tests {
             assert_eq!(app.window_geometry.maximized, maximized);
         }
         app.backend.shutdown();
+    }
+
+    /// A new window, as after the app comes back from the tray, plays the
+    /// Canvas afresh: the last window's player drew a texture that went
+    /// with it, and full screen showed nothing where the video was.
+    #[test]
+    fn a_new_window_starts_the_canvas_afresh() {
+        let mut app = headless_app();
+        app.attach(&egui::Context::default());
+        app.canvas_player = Some(crate::canvas::Player::new(
+            "spotify:track:x",
+            Vec::new().into(),
+            true,
+        ));
+        app.attach(&egui::Context::default());
+        assert!(app.canvas_player.is_none());
+        app.backend.shutdown();
+    }
+
+    /// One pass of a wide full screen with `events`, as the window says
+    /// it is still full screen.
+    #[cfg(feature = "demo")]
+    fn wide_fullscreen_pass(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .fullscreen = Some(true);
+        let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        output.textures_delta.clear();
+    }
+
+    /// With the song's Canvas playing beside the words, Escape and the
+    /// corner's Leave button still end full screen.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn a_canvas_full_screen_still_lets_the_listener_out() {
+        for by_escape in [true, false] {
+            let mut app = headless_app();
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            crate::demo::populate(&mut app);
+            crate::demo::apply_flags(&mut app, None, Some("lyrics-canvas-view"));
+            app.lyrics_fullscreen = Some(false);
+            let corner = egui::pos2(1600.0 - 48.0 - 14.0, 24.0 + 16.0);
+            for _ in 0..6 {
+                wide_fullscreen_pass(&mut app, &ctx, vec![egui::Event::PointerMoved(corner)]);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            assert!(app.canvas_player.is_some(), "the Canvas plays");
+            let press = |pressed| egui::Event::PointerButton {
+                pos: corner,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            if by_escape {
+                wide_fullscreen_pass(
+                    &mut app,
+                    &ctx,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            } else {
+                wide_fullscreen_pass(&mut app, &ctx, vec![press(true)]);
+                wide_fullscreen_pass(&mut app, &ctx, vec![press(false)]);
+            }
+            assert_eq!(app.lyrics_fullscreen, None, "left by escape: {by_escape}");
+            app.backend.shutdown();
+        }
     }
 
     #[cfg(feature = "demo")]

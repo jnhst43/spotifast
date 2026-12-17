@@ -80,6 +80,8 @@ const STALLED_SESSION_GRACE: Duration = Duration::from_secs(5);
 /// Each followed artist's newest albums and singles the New releases
 /// fallback asks for.
 const NEW_RELEASES_PER_ARTIST: u32 = 10;
+/// The largest Canvas video fetched, in bytes: they run to a few megabytes.
+const CANVAS_MOST_BYTES: u64 = 24 * 1024 * 1024;
 /// How many play count reads run at once (`fetch_play_counts`).
 const PLAY_COUNT_READS: usize = 4;
 /// The turns of the play count reads; one app has one Spotify session.
@@ -943,6 +945,9 @@ pub enum Command {
     },
     /// Resolve user ids to display names through the streaming session.
     UserNames(Vec<String>),
+    /// Look up the looping video Spotify's app shows behind the song with
+    /// this URI, its Canvas.
+    Canvas(String),
     /// Read Spotify's play counts for an album's songs or an artist's
     /// popular songs, by the album's or the artist's URI.
     PlayCounts {
@@ -1174,6 +1179,12 @@ pub enum Event {
     /// it. Unlike a profile without a name, it is worth asking again.
     UserNameFailed {
         id: String,
+    },
+    /// The Canvas video of the song `uri`, an MP4 file, `None` when it has
+    /// none, or why it could not be fetched.
+    Canvas {
+        uri: String,
+        result: Result<Option<std::sync::Arc<[u8]>>, String>,
     },
     /// Play counts by track URI for the album or artist `uri`, or why they
     /// could not be read.
@@ -2922,6 +2933,7 @@ impl Worker {
                 Command::UserNames(ids) => self.fetch_user_names(ids),
                 Command::PlayCounts { uri, generation } => self.fetch_play_counts(uri, generation),
                 Command::AlbumRatings(uri) => self.fetch_album_ratings(uri),
+                Command::Canvas(uri) => self.fetch_canvas(uri),
                 Command::FriendActivity(generation) => self.fetch_friend_activity(generation),
                 Command::LoadLikedSongsCache { generation } => {
                     if let Some(account) = self.api.account() {
@@ -5075,6 +5087,52 @@ impl Worker {
 
     /// Look up what critics and listeners made of the album `uri`: open
     /// sources only, through the app's proxy like every other request.
+    /// Ask Spotify for the Canvas of the song `uri`, as its app does, and
+    /// fetch its video. It needs the playback session; without one there is
+    /// no Canvas to show.
+    fn fetch_canvas(&self, uri: String) {
+        let http = self.http.client();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        let send = move |uri, result| {
+            let _ = events.send(Event::Canvas { uri, result });
+            waker.wake();
+        };
+        let Some(engine) = self.engine.clone() else {
+            return send(uri, Err("Canvas videos need playback enabled.".into()));
+        };
+        let mut cancelled = self.session.subscribe();
+        tokio::spawn(async move {
+            let read = async {
+                let Some(url) = session_reads::canvas(engine.session(), &uri).await? else {
+                    return Ok(None);
+                };
+                let http = http.map_err(|error| anyhow::anyhow!(error))?;
+                let response = http.get(&url).send().await?.error_for_status()?;
+                let fits = |length: u64| length <= CANVAS_MOST_BYTES;
+                anyhow::ensure!(
+                    response.content_length().is_none_or(fits),
+                    "the Canvas video is too large"
+                );
+                let video = response.bytes().await?;
+                anyhow::ensure!(fits(video.len() as u64), "the Canvas video is too large");
+                Ok(Some(std::sync::Arc::<[u8]>::from(&video[..])))
+            };
+            let read = tokio::time::timeout(Duration::from_secs(30), read);
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.changed() => Err("The playback session ended.".to_string()),
+                result = read => result
+                    .map_err(|_| "Spotify took too long to answer.".to_string())
+                    .and_then(|result: anyhow::Result<_>| result.map_err(|error| format!("{error:#}"))),
+            };
+            if let Err(error) = &result {
+                log::debug!("No Canvas for {uri}: {error}");
+            }
+            send(uri, result);
+        });
+    }
+
     fn fetch_album_ratings(&self, uri: String) {
         let http = self.http.client();
         let events = self.events.clone();
@@ -6713,7 +6771,7 @@ async fn best_lyrics(
     sooner: impl FnMut(&crate::lyrics::Lyrics) + Send,
 ) -> Result<Option<crate::lyrics::Lyrics>, String> {
     use crate::lyrics::{Candidate, Source};
-    let mut candidates = Vec::with_capacity(5);
+    let mut candidates = Vec::with_capacity(6);
     if let Some(own) = own {
         candidates.push(Candidate::new(
             Source::LocalFile,
@@ -6731,6 +6789,10 @@ async fn best_lyrics(
                     crate::lyrics::amll(http, cache_dir, id),
                 ));
             }
+            candidates.push(Candidate::new(
+                Source::LrcRed,
+                crate::lyrics::lrcred(http, cache_dir, &request.query),
+            ));
             candidates.push(Candidate::new(
                 Source::NetEase,
                 crate::lyrics::netease(http, cache_dir, &request.query),

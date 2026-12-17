@@ -10,13 +10,26 @@ use crate::player::RepeatMode;
 use crate::theme::{self, Icon};
 use crate::util;
 
-use super::widgets::{PlaylistChecks, SliderEvent, thin_slider, thin_slider_at};
+use super::widgets::{PlaylistChecks, SliderEvent, lit_slider, lit_slider_at};
 
 /// How much of the playing art's tint the bar's fill carries.
 const TINT_STRENGTH: f32 = 0.12;
 /// How long the bar takes to cross over to a new song's tint.
 const TINT_FADE_SECONDS: f32 = 0.45;
 const TINT_SESSION_ID: &str = "player-bar-tint-session";
+/// The bar floats as Spotify's does: a rounded card this far from the
+/// window's sides and bottom and from what is above it, in points.
+const FLOAT_MARGIN: i8 = 10;
+const FLOAT_TOP: i8 = 4;
+const FLOAT_RADIUS: f32 = 10.0;
+/// Where on the card the song's colour starts to glow, as a share of its
+/// width, and how strong it is at the right end.
+const GLOW_FROM: f32 = 0.5;
+const GLOW_STRENGTH: f32 = 0.45;
+/// How big the green disc under a saved song's check is, as a radius.
+const SAVED_DISC: f32 = 9.0;
+/// How far below a shuffle or repeat button that is on its dot sits.
+const ON_DOT_BELOW: f32 = 13.0;
 /// The playlist checklist a liked song's heart opens.
 const LIKED_POPUP_ID: &str = "player-bar-liked-playlists";
 /// How strongly the visualizer shows through behind the controls: the
@@ -51,16 +64,52 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .exact_size(theme::PLAYER_BAR_HEIGHT)
         .resizable(false)
         .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(fill)
-                .inner_margin(Margin::symmetric(16, 0)),
-        )
+        .frame(Frame::new().fill(palette.window).inner_margin(Margin {
+            left: 16 + FLOAT_MARGIN,
+            right: 16 + FLOAT_MARGIN,
+            top: FLOAT_TOP,
+            bottom: FLOAT_MARGIN,
+        }))
         .show(ui, |ui| {
             let rect = ui.max_rect();
             let now = app.now_playing();
             // The whole bar, margins included, behind everything else.
             let behind = rect.expand2(vec2(16.0, 0.0));
+            // The card, tinted with the song's colour, clear of the edges.
+            ui.painter().rect(
+                behind,
+                FLOAT_RADIUS,
+                fill,
+                egui::Stroke::new(1.0, palette.outline),
+                egui::StrokeKind::Inside,
+            );
+            // The song's colour glows towards the right end, as the coloured
+            // panel beside Spotify's bar shows through it: one gradient and
+            // one rounded end, nothing a frame notices.
+            if let Some(glow) = glow_colour(fill, palette.panel) {
+                let inside = behind.shrink(1.0);
+                let from = inside.left() + inside.width() * GLOW_FROM;
+                let cap = inside.right() - FLOAT_RADIUS;
+                let mut mesh = egui::Mesh::default();
+                for (x, color) in [(from, Color32::TRANSPARENT), (cap, glow)] {
+                    mesh.colored_vertex(pos2(x, inside.top()), color);
+                    mesh.colored_vertex(pos2(x, inside.bottom()), color);
+                }
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(1, 3, 2);
+                ui.painter().add(mesh);
+                let round = FLOAT_RADIUS as u8 - 1;
+                ui.painter().rect_filled(
+                    Rect::from_min_max(pos2(cap, inside.top()), inside.max),
+                    egui::CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: round,
+                        se: round,
+                    },
+                    glow,
+                );
+            }
             if visualizer(app, ui, behind, now.as_ref()) {
                 theme::visualiser_frame(ui.ctx(), app.visualiser_fps());
             }
@@ -88,11 +137,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.actions.push(Action::CyclePlayerBarVis);
                 }
             }
-            ui.painter().hline(
-                rect.x_range(),
-                rect.top() + 0.5,
-                egui::Stroke::new(1.0, palette.outline),
-            );
             let width = rect.width();
             let side = (width * 0.3).clamp(200.0, 420.0);
             let cy = rect.center().y;
@@ -393,6 +437,26 @@ fn waveform(
 
 /// Ease the final fill's RGB. Untinted custom panels keep their alpha while
 /// the colour returns to the panel colour.
+/// The song's colour, found again from the bar's `fill` it tinted over
+/// `panel` so the glow eases with it, for the glow at the right end; `None`
+/// once no song tints the bar.
+fn glow_colour(fill: Color32, panel: Color32) -> Option<Color32> {
+    if fill == panel {
+        return None;
+    }
+    // The tint was mixed in linear light, so it is taken out there too.
+    let (tinted, ground) = (egui::Rgba::from(fill), egui::Rgba::from(panel));
+    let channel = |tinted: f32, ground: f32| {
+        ((tinted - ground * (1.0 - TINT_STRENGTH)) / TINT_STRENGTH).clamp(0.0, 1.0)
+    };
+    let song = egui::Rgba::from_rgb(
+        channel(tinted.r(), ground.r()),
+        channel(tinted.g(), ground.g()),
+        channel(tinted.b(), ground.b()),
+    );
+    Some(Color32::from(song).gamma_multiply(GLOW_STRENGTH))
+}
+
 fn eased_fill(ctx: &egui::Context, panel: Color32, tint: Option<Color32>) -> Color32 {
     let target = tint.map_or(panel, |tint| super::blend(panel, tint, TINT_STRENGTH));
     // Color32 stores premultiplied RGB, so interpolate unmultiplied channels.
@@ -604,17 +668,17 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
 
     if !now.is_episode {
         let saved = app.is_saved(&now.uri).unwrap_or(false);
-        // A liked heart stays green under the pointer, like shuffle.
+        // A saved song's check sits on a green disc, as Spotify's does.
         let (icon, color, hover, tooltip) = if saved {
             (
-                Icon::HeartFilled,
-                palette.accent,
-                palette.accent_hover,
+                Icon::Check,
+                palette.window,
+                palette.window,
                 gettext(app.locale, "Add to playlist"),
             )
         } else {
             (
-                Icon::Heart,
+                Icon::CirclePlus,
                 palette.secondary,
                 palette.text,
                 gettext(app.locale, "Save to Liked Songs"),
@@ -629,7 +693,17 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
                 .max_rect(heart_rect)
                 .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
         );
-        let response = theme::icon_button(&mut heart_ui, icon, 17.0, color, hover, &tooltip);
+        if saved {
+            let disc = if ui.rect_contains_pointer(heart_rect) {
+                palette.accent_hover
+            } else {
+                palette.accent
+            };
+            ui.painter()
+                .circle_filled(heart_rect.center(), SAVED_DISC, disc);
+        }
+        let size = if saved { 12.0 } else { 17.0 };
+        let response = theme::icon_button(&mut heart_ui, icon, size, color, hover, &tooltip);
         let popup_id = egui::Id::unique(LIKED_POPUP_ID);
         let query_id = popup_id.with("query");
         let checks_id = popup_id.with("checks");
@@ -781,6 +855,13 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         hidden,
         &gettext(app.locale, "Shuffle"),
     );
+    if shuffle && !hidden {
+        ui.painter().circle_filled(
+            shuffle_button.rect.center() + vec2(0.0, ON_DOT_BELOW),
+            2.0,
+            palette.accent,
+        );
+    }
     shuffle_button.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::CheckBox,
@@ -799,8 +880,8 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[1]),
         Icon::SkipBackFilled,
-        18.0,
-        dim,
+        20.0,
+        palette.text,
         palette.text,
         hidden,
         &gettext(app.locale, "Previous"),
@@ -828,15 +909,17 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         };
         let hover = palette.text_hover();
         let id = transport_id(ui, "play");
-        if theme::circle_button_in_cell(
+        // A plain white sign, as Spotify's bar shows it, a little larger
+        // than the buttons beside it.
+        if theme::icon_button_in_cell(
             ui,
             id,
             disc,
             icon,
-            36.0,
+            30.0,
             palette.text,
             hover,
-            palette.window,
+            hidden,
             &if playing {
                 gettext(app.locale, "Pause")
             } else {
@@ -855,8 +938,8 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[3]),
         Icon::SkipForwardFilled,
-        18.0,
-        dim,
+        20.0,
+        palette.text,
         palette.text,
         hidden,
         &gettext(app.locale, "Next"),
@@ -880,7 +963,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         ),
     };
     let id = transport_id(ui, "repeat");
-    if theme::icon_button_in_cell(
+    let repeat_button = theme::icon_button_in_cell(
         ui,
         id,
         slot(widths[4]),
@@ -894,9 +977,15 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         },
         hidden,
         &tooltip,
-    )
-    .clicked()
-    {
+    );
+    if repeat != RepeatMode::Off && !hidden {
+        ui.painter().circle_filled(
+            repeat_button.rect.center() + vec2(0.0, ON_DOT_BELOW),
+            2.0,
+            palette.accent,
+        );
+    }
+    if repeat_button.clicked() {
         app.actions.push(Action::CycleRepeat);
     }
 
@@ -934,7 +1023,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     } else {
         0.0
     };
-    match thin_slider_at(
+    match lit_slider_at(
         ui,
         &palette,
         egui::Id::unique("seek-slider"),
@@ -1001,7 +1090,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         }
     }
     let controls = ui.add_enabled_ui(adjustable, |ui| {
-        match thin_slider(
+        match lit_slider(
             ui,
             &palette,
             egui::Id::unique("volume-slider"),
@@ -1246,6 +1335,25 @@ fn stream_detail(
 #[cfg(test)]
 mod player_bar_tint_tests {
     use super::*;
+
+    /// The glow at the bar's right end is the song's own colour, found again
+    /// from the bar's tinted fill so it fades with it; no song, no glow.
+    #[test]
+    fn the_glow_is_the_songs_colour() {
+        let panel = Color32::from_rgb(24, 24, 24);
+        let song = Color32::from_rgb(200, 30, 40);
+        let fill = super::super::blend(panel, song, TINT_STRENGTH);
+        let glow = glow_colour(fill, panel).expect("a glow");
+        let wanted = song.gamma_multiply(GLOW_STRENGTH);
+        for (got, want) in [
+            (glow.r(), wanted.r()),
+            (glow.g(), wanted.g()),
+            (glow.b(), wanted.b()),
+        ] {
+            assert!(got.abs_diff(want) <= 12, "{glow:?} for {wanted:?}");
+        }
+        assert_eq!(glow_colour(panel, panel), None);
+    }
     use crate::theme::Palette;
 
     /// Run one frame at `time` and report the bar's actual fill.

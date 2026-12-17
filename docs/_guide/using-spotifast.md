@@ -865,22 +865,39 @@ Choose the microphone button in the player bar, or press **L**, to open lyrics.
 A local file from a playlist shows the words in a `.lrc` file of the same name
 beside it, or in its own tags, and the cover in its tags. Unless those words
 are timed, Spotifast asks Spotify, the
-[AMLL TTML database](https://github.com/amll-dev/amll-ttml-db), NetEase Cloud
-Music and LRCLIB at the same time and shows the best answer: words timed one
-by one first, then lines timed one by one, then plain text. Timed lines show
-as soon as they arrive while a source that times each word may still answer.
-Under the last line, Spotifast names where the lyrics came from and, for the
-AMLL database, who timed them.
+[AMLL TTML database](https://github.com/amll-dev/amll-ttml-db),
+[lrc.red](https://lrc.red), NetEase Cloud Music and LRCLIB at the same time
+and shows the best answer: words timed one by one first, then lines timed one
+by one, then plain text. Timed lines show as soon as they arrive while a
+source that times each word may still answer. Under the last line, Spotifast
+names where the lyrics came from and, for the AMLL database, who timed them;
+lrc.red's credit links to lrc.red, as it asks. lrc.red also asks every app to
+say who runs it: set the environment variable `SPOTIFAST_CONTACT` to an
+address it may reach you at, and Spotifast sends it along with its name.
 
-Lyrics timed word by word fill in as each word is sung, like karaoke. Backing
-vocals sit smaller under their line, and a second singer's lines keep to the
-right. A `.lrc` file with a time before each word is shown the same way.
-In full screen, as in Spicy Lyrics, the line being sung turns white with a
-soft glow, over the album art blurred several times and slowly turning, its
-colours drifting into one another. With reduced motion turned on in the
-system, or while the music is paused, the art holds still.
-Synced lyrics follow the playing line automatically. Scroll to pause following,
-choose **Follow** to resume it, or choose a line to jump to that part of the song.
+Lyrics timed word by word fill in as each word is sung, like karaoke, with a
+soft edge that sweeps through each word. Backing vocals sit smaller under
+their line, and a second singer's lines keep to the right. A `.lrc` file
+with a time before each word is shown the same way. Lyrics timed only line
+by line fill in word by word too: Spotifast spreads each line's words over
+the time before the next line, by how long each word takes to say. That
+timing is an estimate, so those words move less, and the lyrics still count
+as timed lines when sources are compared.
+In full screen, as in Spicy Lyrics, the word being sung glows as it
+fills and rises a little, and a note held long lights its letters one by
+one; the words keep their size, so the whole line stands out. Ad-libs and
+other backing vocals open under their line while it is sung, light up as
+they are sung, and close once it is over. The lines
+already sung stay a soft white above, the lines to come wait dimmer below,
+going out of focus the further off they are, and three dots stand in for a
+long pause in the singing. The album art behind them is blurred several
+times, vivid, and slowly turning, its colours drifting into one another.
+With reduced motion turned on in the system, nothing moves but the colour
+of the words, and while the music is paused the art holds still.
+Synced lyrics follow the playing line automatically. Scroll to pause following;
+it resumes on its own four seconds after you stop scrolling while the song
+plays, or at once when you choose **Follow**. Choose a line to jump to that
+part of the song.
 Scrolling to the end of synced lyrics removes the empty room once the lines
 below the sung line fill the view. Near the end, just enough room remains for
 the sung line to reach its follow position about a fifth of the way down.
@@ -891,10 +908,32 @@ The expand button in the lyrics panel or at the right of the player bar, or
 window has no room for the player bar's button. Press **F** or **Esc**, or
 choose the shrink button, to return to your previous window size. Full-screen lyrics
 scroll smoothly and highlight the playing line automatically. Scrolling by
-hand pauses following; choose **Follow** to resume. Since 0.11.0, a wide
-window shows the song's cover beside the lyrics, the two centred together,
-and a song without words, such as an instrumental, shows just its cover in
-the middle of the screen.
+hand pauses following for a few seconds; choose **Follow** to resume at once.
+A wide window shows
+the song's cover large on the left, with how far the song has come (drag it
+to seek), its title and its artists under it, and the lyrics to its right,
+the line being sung a little above the middle. A song without words, such
+as an instrumental, shows just its cover in the middle of the screen. In
+this wide layout the player bar stays away: point at the cover, or at the
+song over a Canvas, and the song's controls come up on it: shuffle,
+previous, play or pause, next and repeat. While the music plays and the
+pointer rests, the shrink button fades away after three seconds; move the
+pointer or press a key to bring it back. A narrow window keeps the player
+bar, which comes and goes the same way.
+
+The lyrics panel shows the playing song's cover over its words, with the
+same moving art behind them as full screen.
+
+When the song has a Canvas, the short looping video Spotify's app shows
+behind it, full-screen lyrics play it sharp on the left of the window,
+fading into the cover's moving art towards the words, and the song's
+title, artists and progress move to the bottom left. The video keeps to
+the music: it
+pauses when the music pauses, and holds still on its first frame when your
+system asks for less motion. SpotiFast fetches a Canvas only while lyrics
+are full screen, keeps only the playing song's, and stops decoding it as
+soon as you leave full screen. Decoding runs on a thread of its own, in
+software, so the window never waits for it.
 
 Press **V** in full screen lyrics, or click anywhere that isn't a line of
 lyrics or a control, to put MilkDrop behind the words instead of the cover's

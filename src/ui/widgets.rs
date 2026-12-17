@@ -3281,6 +3281,47 @@ pub fn thin_slider_at(
     rect: Rect,
     wheel_step: Option<f32>,
 ) -> SliderEvent {
+    slider_at(ui, (palette, false), id, label, value, rect, wheel_step)
+}
+
+/// A [`thin_slider`] that always shows its handle and its fill in the
+/// accent colour, as the player bar's do.
+pub fn lit_slider(
+    ui: &mut Ui,
+    palette: &Palette,
+    id: egui::Id,
+    label: &str,
+    value: f32,
+    width: f32,
+    wheel_step: Option<f32>,
+) -> SliderEvent {
+    let (_, rect) = ui.allocate_space(vec2(width, 16.0));
+    lit_slider_at(ui, palette, id, label, value, rect, wheel_step)
+}
+
+/// A [`lit_slider`] over `rect`, without a place in `ui`'s layout.
+pub fn lit_slider_at(
+    ui: &Ui,
+    palette: &Palette,
+    id: egui::Id,
+    label: &str,
+    value: f32,
+    rect: Rect,
+    wheel_step: Option<f32>,
+) -> SliderEvent {
+    slider_at(ui, (palette, true), id, label, value, rect, wheel_step)
+}
+
+/// The slider over `rect`, `lit` when it always shows its handle.
+fn slider_at(
+    ui: &Ui,
+    (palette, lit): (&Palette, bool),
+    id: egui::Id,
+    label: &str,
+    value: f32,
+    rect: Rect,
+    wheel_step: Option<f32>,
+) -> SliderEvent {
     let response = ui.interact(rect, id, Sense::click_and_drag());
     let dragging_value = ui.data(|data| data.get_temp::<f32>(id));
     let pointer_value = response
@@ -3383,11 +3424,16 @@ pub fn thin_slider_at(
             bar.min,
             pos2(bar.left() + bar.width() * shown.clamp(0.0, 1.0), bar.max.y),
         );
-        let fill = if active { palette.accent } else { palette.text };
+        let fill = if active || lit {
+            palette.accent
+        } else {
+            palette.text
+        };
         ui.painter().rect_filled(filled, 2.0, fill);
-        if active {
+        if active || lit {
+            let knob = if active { 6.0 } else { 5.0 };
             ui.painter()
-                .circle_filled(pos2(filled.right(), bar.center().y), 6.0, palette.text);
+                .circle_filled(pos2(filled.right(), bar.center().y), knob, palette.text);
         }
     }
     event

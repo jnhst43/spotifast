@@ -94,9 +94,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         );
     }
-    player_bar::show(app, ui);
+    // Full screen lyrics keep their controls only while the pointer moves.
+    let controls = app.lyrics_fullscreen.is_none() || lyrics::fullscreen_controls(app, ctx);
+    // The Canvas plays only behind full screen lyrics.
+    if app.lyrics_fullscreen.is_none() {
+        app.canvas_player = None;
+    }
+    // Full screen beside the cover keeps the song's controls on the cover,
+    // and the player bar stays away.
+    let on_cover = app.lyrics_fullscreen.is_some() && lyrics::cover_holds_controls(app, ctx);
+    if controls && !on_cover {
+        player_bar::show(app, ui);
+    }
     if app.lyrics_fullscreen.is_some() {
-        lyrics::fullscreen(app, ui);
+        lyrics::fullscreen(app, ui, controls);
     } else {
         if app.settings.sidebar_visible {
             sidebar::show(app, ui);

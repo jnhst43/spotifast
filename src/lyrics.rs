@@ -18,6 +18,7 @@
 //! same title.
 
 mod amll;
+mod lrcred;
 mod netease;
 mod ttml;
 
@@ -89,6 +90,10 @@ pub struct Line {
     /// Sung by the other voice of a duet, so drawn against the other edge.
     #[serde(default, skip_serializing_if = "is_false")]
     pub opposite: bool,
+    /// Its words were timed here, from the line's own time and the next
+    /// line's, rather than by the source: a guess at when each is sung.
+    #[serde(skip)]
+    pub estimated: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -143,6 +148,7 @@ impl Line {
             syllables,
             background,
             opposite,
+            estimated: false,
         })
     }
 
@@ -193,6 +199,8 @@ pub enum Source {
     /// The playing file's own tags or the `.lrc` file beside it.
     LocalFile,
     Amll,
+    /// lrc.red, which asks that its lyrics link back to it.
+    LrcRed,
     Spotify,
     NetEase,
     Lrclib,
@@ -204,10 +212,17 @@ impl Source {
         match self {
             Self::LocalFile => "the file",
             Self::Amll => "AMLL TTML DB",
+            Self::LrcRed => "lrc.red",
             Self::Spotify => "Spotify",
             Self::NetEase => "NetEase Cloud Music",
             Self::Lrclib => "LRCLIB",
         }
+    }
+
+    /// The page the credit for the source's lyrics links to, where the
+    /// source asks for one.
+    pub fn link(self) -> Option<&'static str> {
+        (self == Self::LrcRed).then_some("https://lrc.red")
     }
 }
 
@@ -293,6 +308,38 @@ impl Lyrics {
             .lines
             .partition_point(|line| line.at_ms.is_some_and(|at| at <= position_ms));
         started.checked_sub(1)
+    }
+
+    /// These lyrics with each timed line that has words but no timing for
+    /// them timed word by word, from its own start and the next line's, so
+    /// that the line being sung fills as karaoke does. Its words share the
+    /// line's time by how long they take to say, their syllables roughly,
+    /// and the line takes the time there is before the next one, a breath
+    /// short of it, at no slower than a ballad's pace and no faster than a
+    /// quick verse's. Lines so timed say so in [`Line::estimated`]. Lyrics
+    /// without timing, and lines the source timed word by word, stay as
+    /// they are; nothing here changes how good the lyrics count as.
+    pub fn with_estimated_words(mut self) -> Self {
+        if !self.synced {
+            return self;
+        }
+        let starts: Vec<Option<u32>> = self.lines.iter().map(|line| line.at_ms).collect();
+        for (index, line) in self.lines.iter_mut().enumerate() {
+            if !line.syllables.is_empty() || line.text.trim().is_empty() {
+                continue;
+            }
+            let Some(at) = line.at_ms else {
+                continue;
+            };
+            let next = starts[index + 1..]
+                .iter()
+                .flatten()
+                .copied()
+                .find(|next| *next > at);
+            line.syllables = estimated_words(&line.text, at, next);
+            line.estimated = !line.syllables.is_empty();
+        }
+        self
     }
 
     /// Whether line `index`, though no longer the line [`Self::active_line`]
@@ -397,6 +444,20 @@ pub async fn amll(http: &reqwest::Client, cache_dir: &Path, id: &str) -> Result<
     .await
 }
 
+/// Words from lrc.red for the recording `query` names, timed syllable by
+/// syllable where it has that, remembered like every other answer.
+pub async fn lrcred(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    query: &Query,
+) -> Result<Option<Lyrics>> {
+    remembered(
+        cache_dir.join(format!("lrcred-{}.json", cache_key(query))),
+        lrcred::fetch(http, query),
+    )
+    .await
+}
+
 /// Words from NetEase Cloud Music for the recording `query` names, timed
 /// word by word where NetEase has that. The AMLL TTML DB's file for the
 /// NetEase song comes first.
@@ -470,17 +531,19 @@ type Rank = (Quality, u8);
 /// searches by name. NetEase times words for nearly everything it has, where
 /// Spotify and LRCLIB time lines.
 fn trust(source: Source, quality: Quality) -> u8 {
-    const KARAOKE: [Source; 5] = [
+    const KARAOKE: [Source; 6] = [
         Source::LocalFile,
         Source::Amll,
+        Source::LrcRed,
         Source::NetEase,
         Source::Spotify,
         Source::Lrclib,
     ];
-    const LINES: [Source; 5] = [
+    const LINES: [Source; 6] = [
         Source::LocalFile,
         Source::Spotify,
         Source::Lrclib,
+        Source::LrcRed,
         Source::NetEase,
         Source::Amll,
     ];
@@ -1036,6 +1099,130 @@ fn push_normalized(out: &mut String, space: &mut bool, c: char) {
     }
 }
 
+/// The slowest and the quickest a line timed as a whole is taken to be
+/// sung at, in milliseconds a beat: a ballad's pace and a quick verse's.
+const SLOWEST_BEAT_MS: f32 = 600.0;
+const QUICKEST_BEAT_MS: f32 = 120.0;
+/// The pace of the last line, which has no next line to go by.
+const LAST_LINE_BEAT_MS: f32 = 320.0;
+/// The breath taken before the next line, in milliseconds.
+const BREATH_MS: u32 = 150;
+
+/// Whether `c` is of a script written without spaces between words, kana
+/// and Chinese characters, where each character is a word of its own to
+/// the eye and a beat to the ear.
+pub fn unspaced(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+}
+
+/// The words of `text` timed one after another from `at`, sharing the time
+/// before `next` as [`Lyrics::with_estimated_words`] says. Together they
+/// are `text` again, character for character.
+fn estimated_words(text: &str, at: u32, next: Option<u32>) -> Vec<Syllable> {
+    let words = spoken_words(text);
+    let beats: Vec<f32> = words.iter().map(|word| beats(word)).collect();
+    let total: f32 = beats.iter().sum();
+    if words.is_empty() || total <= 0.0 {
+        return Vec::new();
+    }
+    let span = match next {
+        Some(next) => {
+            let room = next.saturating_sub(at);
+            (room.saturating_sub(BREATH_MS) as f32)
+                .clamp(total * QUICKEST_BEAT_MS, total * SLOWEST_BEAT_MS)
+                .min(room as f32)
+        }
+        None => total * LAST_LINE_BEAT_MS,
+    }
+    .max(1.0);
+    let mut timed = Vec::with_capacity(words.len());
+    let mut done = 0.0;
+    for (word, beat) in words.into_iter().zip(beats) {
+        let start_ms = at + (span * done / total).round() as u32;
+        done += beat;
+        let end_ms = at + (span * done / total).round() as u32;
+        timed.push(Syllable {
+            start_ms,
+            end_ms,
+            text: word,
+        });
+    }
+    timed
+}
+
+/// `text` in words, each with the spaces after it, so that together they
+/// are `text`; spaces before the first word go with it. In a script written
+/// without spaces each character is a word.
+fn spoken_words(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut after_space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            word.push(c);
+            after_space = true;
+            continue;
+        }
+        let apart = after_space || unspaced(c) || word.chars().next_back().is_some_and(unspaced);
+        if apart && !word.trim().is_empty() {
+            words.push(std::mem::take(&mut word));
+        }
+        after_space = false;
+        word.push(c);
+    }
+    if !word.is_empty() {
+        match words.last_mut() {
+            Some(last) if word.trim().is_empty() => last.push_str(&word),
+            _ => words.push(word),
+        }
+    }
+    words
+}
+
+/// How long `word` takes to say, in beats: its syllables, counted as its
+/// runs of vowels, a little more the longer it is; a beat for each Hangul
+/// block and each character of a script written without spaces; and a
+/// little for a word of punctuation alone, such as a dash.
+fn beats(word: &str) -> f32 {
+    let mut vowels = 0u32;
+    let mut letters = 0u32;
+    let mut blocks = 0u32;
+    let mut in_vowel = false;
+    for c in word.chars() {
+        if unspaced(c) || ('\u{ac00}'..='\u{d7af}').contains(&c) {
+            blocks += 1;
+            in_vowel = false;
+            continue;
+        }
+        if !c.is_alphanumeric() {
+            in_vowel = false;
+            continue;
+        }
+        letters += 1;
+        let vowel = matches!(
+            fold(c).to_ascii_lowercase(),
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y'
+        );
+        if vowel && !in_vowel {
+            vowels += 1;
+        }
+        in_vowel = vowel;
+    }
+    if blocks > 0 {
+        return blocks as f32 + letters as f32 * 0.3;
+    }
+    if letters == 0 {
+        return 0.3;
+    }
+    // Letters of scripts whose vowels are not told apart here count by length.
+    let syllables = if vowels > 0 {
+        vowels as f32
+    } else {
+        (letters as f32 / 2.5).max(1.0)
+    };
+    syllables + letters as f32 * 0.1
+}
+
 /// The plain letter behind the Latin accents titles most often carry.
 fn fold(c: char) -> char {
     match c {
@@ -1254,6 +1441,124 @@ fn write_cache(path: &Path, found: &Option<Lyrics>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line timed as a whole is timed word by word from its start to just
+    /// before the next line, its words in the order sung and together the
+    /// line again; the longer word takes longer.
+    #[test]
+    fn lines_timed_whole_get_their_words_timed_from_the_lines() {
+        let lyrics = Lyrics::timed(
+            vec![
+                Line::at(Some(1_000), "But I can do a lot with fifteen minutes"),
+                Line::at(Some(4_500), "Sure"),
+            ],
+            Source::Lrclib,
+        )
+        .unwrap()
+        .with_estimated_words();
+        assert_eq!(lyrics.quality(), Quality::Lines, "still lines, for ranking");
+        let line = &lyrics.lines[0];
+        assert!(line.estimated);
+        let joined: String = line
+            .syllables
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect();
+        assert_eq!(joined, line.text);
+        assert_eq!(line.syllables.len(), 9);
+        assert_eq!(line.syllables[0].start_ms, 1_000);
+        let last = line.syllables.last().unwrap();
+        assert_eq!(
+            last.end_ms,
+            4_500 - BREATH_MS,
+            "a breath before the next line"
+        );
+        assert!(
+            line.syllables
+                .windows(2)
+                .all(|pair| pair[0].end_ms == pair[1].start_ms),
+            "one word after another"
+        );
+        let length = |word: &Syllable| word.end_ms - word.start_ms;
+        assert!(
+            length(&line.syllables[7]) > length(&line.syllables[1]),
+            "fifteen over I"
+        );
+        assert!(line.end_ms.is_none(), "where it ends is still unknown");
+    }
+
+    /// A long instrumental gap after a line does not stretch its words past
+    /// a ballad's pace, a crowded line squeezes them no further than the
+    /// room there is, and the last line takes an ordinary pace.
+    #[test]
+    fn estimated_words_keep_to_a_singable_pace() {
+        let slow = estimated_words("Hello world", 0, Some(60_000));
+        assert!(slow.last().unwrap().end_ms < 5_000, "{slow:?}");
+        let crowded = estimated_words("So many words in so little time", 0, Some(400));
+        assert!(crowded.last().unwrap().end_ms <= 400, "{crowded:?}");
+        let last = estimated_words("Goodnight", 10_000, None);
+        assert!(
+            last[0].end_ms > 10_000 && last[0].end_ms < 12_000,
+            "{last:?}"
+        );
+    }
+
+    /// Words are split where they are spaced, each character of a script
+    /// written without spaces is a word, and nothing is lost or added.
+    #[test]
+    fn lines_split_into_words_and_back() {
+        for text in [
+            "Hello world",
+            "  two  spaces ",
+            "我爱你 love",
+            "あa",
+            "...",
+            "Beni-bachi!",
+        ] {
+            let words = spoken_words(text);
+            assert_eq!(words.concat(), text, "{text}");
+        }
+        assert_eq!(spoken_words("我爱你 love"), ["我", "爱", "你 ", "love"]);
+        assert!(beats("fifteen") > beats("I"));
+        assert!(beats("—") < beats("I"));
+        assert_eq!(beats("사랑해"), 3.0);
+    }
+
+    /// Lines the source timed word by word, lyrics without timing and lines
+    /// without words are left as they came.
+    #[test]
+    fn only_lines_timed_whole_are_estimated() {
+        let timed = Line::sung(
+            None,
+            None,
+            vec![Syllable {
+                start_ms: 0,
+                end_ms: 500,
+                text: "Hi".into(),
+            }],
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let lyrics = Lyrics::timed(
+            vec![
+                timed.clone(),
+                Line::at(Some(2_000), ""),
+                Line::at(Some(3_000), "There"),
+            ],
+            Source::Lrclib,
+        )
+        .unwrap()
+        .with_estimated_words();
+        assert_eq!(lyrics.lines[0], timed);
+        assert!(lyrics.lines[1].syllables.is_empty());
+        assert!(lyrics.lines[2].estimated);
+        let plain = Lyrics {
+            lines: vec![Line::at(None, "Words")],
+            ..Lyrics::default()
+        };
+        assert_eq!(plain.clone().with_estimated_words(), plain);
+    }
 
     /// A local lyrics service that gives each request, in turn, one of
     /// `answers`, and in the end says which paths were asked for.

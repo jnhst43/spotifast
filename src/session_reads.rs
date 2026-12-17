@@ -2139,6 +2139,132 @@ fn iso8601(timestamp_ms: i64) -> Option<String> {
         .map(|time| time.to_string())
 }
 
+/// The Canvas kinds that are videos: plain, looping, and looping from a
+/// random point. The others are pictures.
+const CANVAS_VIDEOS: [u64; 3] = [1, 2, 3];
+
+/// The address of the looping video Spotify's own app shows behind the song
+/// `uri`, its Canvas, or `None` when the song has none. Asked of Spotify as
+/// its app asks, with the session's own credentials.
+pub async fn canvas(session: &Session, uri: &str) -> anyhow::Result<Option<String>> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/x-protobuf"),
+    );
+    let response = session
+        .spclient()
+        .request(
+            &reqwest::Method::POST,
+            "/canvaz-cache/v0/canvases",
+            Some(headers),
+            Some(&canvas_request(uri)),
+        )
+        .await?;
+    canvas_video(&response, uri)
+        .ok_or_else(|| anyhow::anyhow!("Spotify's Canvas answer is malformed"))
+}
+
+/// Spotify's Canvas request for the song `uri`, an `EntityCanvazRequest`
+/// holding one entity, written out by hand: the protocol files librespot
+/// carries have no message for it.
+fn canvas_request(uri: &str) -> Vec<u8> {
+    let entity = length_delimited(1, uri.as_bytes());
+    length_delimited(1, &entity)
+}
+
+/// Protobuf field `number` holding `bytes`.
+fn length_delimited(number: u64, bytes: &[u8]) -> Vec<u8> {
+    let mut field = Vec::with_capacity(bytes.len() + 6);
+    put_varint(&mut field, (number << 3) | 2);
+    put_varint(&mut field, bytes.len() as u64);
+    field.extend_from_slice(bytes);
+    field
+}
+
+/// Appends `value` to `out` as a protobuf varint.
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// Takes a protobuf varint off the front of `bytes`.
+fn take_varint(bytes: &mut &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = bytes.split_first()?;
+        *bytes = rest;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// A protobuf field's value, as far as Canvas answers need it.
+enum Field<'a> {
+    Number(u64),
+    Bytes(&'a [u8]),
+    Other,
+}
+
+/// The fields of the protobuf message `bytes`, each with its number, or
+/// `None` if the message is malformed.
+fn fields(mut bytes: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
+    let mut fields = Vec::new();
+    while !bytes.is_empty() {
+        let key = take_varint(&mut bytes)?;
+        let value = match key & 7 {
+            0 => Field::Number(take_varint(&mut bytes)?),
+            2 => {
+                let length = usize::try_from(take_varint(&mut bytes)?).ok()?;
+                let (value, rest) = bytes.split_at_checked(length)?;
+                bytes = rest;
+                Field::Bytes(value)
+            }
+            wire @ (1 | 5) => {
+                let (_, rest) = bytes.split_at_checked(if wire == 1 { 8 } else { 4 })?;
+                bytes = rest;
+                Field::Other
+            }
+            _ => return None,
+        };
+        fields.push((key >> 3, value));
+    }
+    Some(fields)
+}
+
+/// The video for the song `uri` in Spotify's Canvas answer `response`: the
+/// first canvas for that song that is a video, `None` inside when there is
+/// none, and `None` outside when the answer is malformed.
+fn canvas_video(response: &[u8], uri: &str) -> Option<Option<String>> {
+    for (number, field) in fields(response)? {
+        let (1, Field::Bytes(canvas)) = (number, field) else {
+            continue;
+        };
+        let (mut url, mut kind, mut entity) = (None, 0, None);
+        for (number, field) in fields(canvas)? {
+            match (number, field) {
+                (2, Field::Bytes(value)) => url = std::str::from_utf8(value).ok(),
+                (4, Field::Number(value)) => kind = value,
+                (5, Field::Bytes(value)) => entity = std::str::from_utf8(value).ok(),
+                _ => {}
+            }
+        }
+        if CANVAS_VIDEOS.contains(&kind)
+            && entity.is_none_or(|entity| entity == uri)
+            && let Some(url) = url.filter(|url| url.starts_with("https://"))
+        {
+            return Some(Some(url.to_string()));
+        }
+    }
+    Some(None)
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -3840,5 +3966,49 @@ mod tests {
         assert_eq!(friends[0].album_uri, None);
         assert_eq!(friends[1].context_name.as_deref(), Some("Mix"));
         assert!(friends_from_json(&serde_json::json!({})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod canvas_tests {
+    use super::*;
+
+    /// An answer's canvas of `kind` for `entity`, found at `url`.
+    fn canvas(url: &str, kind: u64, entity: &str) -> Vec<u8> {
+        let mut canvas = length_delimited(1, b"id");
+        canvas.extend(length_delimited(2, url.as_bytes()));
+        put_varint(&mut canvas, 4 << 3);
+        put_varint(&mut canvas, kind);
+        canvas.extend(length_delimited(5, entity.as_bytes()));
+        length_delimited(1, &canvas)
+    }
+
+    /// The request names the song as Spotify's app does, and the answer's
+    /// first video for that song is the one shown; pictures, other songs'
+    /// canvases and broken answers are not.
+    #[test]
+    fn canvas_answers_give_the_songs_video() {
+        let uri = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
+        let request = canvas_request(uri);
+        assert_eq!(request[..4], [0x0a, 38, 0x0a, 36]);
+        assert_eq!(&request[4..], uri.as_bytes());
+        let mut answer = canvas("https://canvaz.scdn.co/a.jpg", 0, uri);
+        answer.extend(canvas(
+            "https://canvaz.scdn.co/other.mp4",
+            2,
+            "spotify:track:other",
+        ));
+        answer.extend(canvas("https://canvaz.scdn.co/b.cnvs.mp4", 2, uri));
+        // A field the answer also carries: how long it may be kept.
+        put_varint(&mut answer, 2 << 3);
+        put_varint(&mut answer, 3600);
+        assert_eq!(
+            canvas_video(&answer, uri),
+            Some(Some("https://canvaz.scdn.co/b.cnvs.mp4".to_string()))
+        );
+        let picture = canvas("https://canvaz.scdn.co/a.jpg", 0, uri);
+        assert_eq!(canvas_video(&picture, uri), Some(None));
+        assert_eq!(canvas_video(&[], uri), Some(None));
+        assert_eq!(canvas_video(&[0x0a, 50, 1], uri), None);
     }
 }
