@@ -261,6 +261,9 @@ pub const COMPACT_ROW_HEIGHT: f32 = 48.0;
 /// The compact track list: one line, no cover.
 pub const THIN_ROW_HEIGHT: f32 = 36.0;
 pub const PLAYER_BAR_HEIGHT: f32 = 88.0;
+/// The room a page or panel keeps free at its foot, as a margin, for the
+/// player bar floating over it.
+pub const PLAYER_BAR_ROOM: i8 = PLAYER_BAR_HEIGHT as i8;
 /// The narrowest either right-hand panel goes. The queue and the lyrics
 /// take the same edge and swap places there, so a width that suits one
 /// has to suit the other, or the window would jump on the swap.

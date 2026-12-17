@@ -156,6 +156,9 @@ Double-click a song to start at that row. Sorting the table plays its chosen
 order when Shuffle is off. Shuffle chooses a random starting song unless you
 choose a specific row. To resume the current song at its paused position,
 use **Play** in the bottom player bar or press `Space`.
+With Soloist, a song paused on your phone, a tablet or another computer
+carries on here, at the same place, when you press **Play**; pick that
+device in the device picker to play it there instead.
 
 To hear a song immediately after the current one, right-click it and choose
 **Play next**. A selection of songs is inserted in displayed order, ahead of
@@ -511,6 +514,15 @@ rows. In **Spotify custom order**, it appears after the playlists because it
 has no place in Spotify's playlist tree. Returning to **Local custom order**
 restores its saved position. Dragging a song onto Liked Songs still saves that
 song, wherever the row sits.
+
+The player bar floats over the bottom of the window as a rounded card, tinted
+with the colour of the song's cover. Under the song's artists it names who
+produced the song, as Spotify's credits list them; a name opens that
+producer's artist page where Spotify has one. Pages and side panels run on under it,
+so you can scroll their end clear of it, and the card is frosted glass: the
+colours under it mix in softly, such as the art behind the lyrics panel and
+the lines still to come, while their words stay hidden. On computers whose
+graphics cannot blur, the card stays solid.
 
 **Player bar visualizer** in **Settings > Appearance** shows the song moving
 behind the player bar's controls: **Spectrum** draws glowing bars from bass
@@ -886,8 +898,11 @@ as timed lines when sources are compared.
 In full screen, as in Spicy Lyrics, the word being sung glows as it
 fills and rises a little, and a note held long lights its letters one by
 one; the words keep their size, so the whole line stands out. Ad-libs and
-other backing vocals open under their line while it is sung, light up as
-they are sung, and close once it is over. The lines
+other backing vocals open under their line while it is sung, without the
+parentheses around them, light up as
+they are sung, and close once it is over. Ad-libs that the lyrics only
+write in parentheses after the words, such as "(Blame it on me)", are shown
+the same way. The lines
 already sung stay a soft white above, the lines to come wait dimmer below,
 going out of focus the further off they are, and three dots stand in for a
 long pause in the singing. The album art behind them is blurred several
@@ -906,12 +921,16 @@ Untimed lyrics stop with only a small margin below the last line.
 The expand button in the lyrics panel or at the right of the player bar, or
 **F** when no text field has focus, opens lyrics in full screen. A narrow
 window has no room for the player bar's button. Press **F** or **Esc**, or
-choose the shrink button, to return to your previous window size. Full-screen lyrics
+choose the shrink button, to return to your previous window size. On Windows,
+**Esc** also takes a window that is full screen without lyrics back to an
+ordinary window. Full-screen lyrics
 scroll smoothly and highlight the playing line automatically. Scrolling by
 hand pauses following for a few seconds; choose **Follow** to resume at once.
 A wide window shows
 the song's cover large on the left, with how far the song has come (drag it
-to seek), its title and its artists under it, and the lyrics to its right,
+to seek), its title and its artists under it, how often it was played and
+who produced it, as Spotify's credits name them (a name opens that
+producer's artist page where Spotify has one), and the lyrics to its right,
 the line being sung a little above the middle. A song without words, such
 as an instrumental, shows just its cover in the middle of the screen. In
 this wide layout the player bar stays away: point at the cover, or at the
@@ -926,7 +945,9 @@ same moving art behind them as full screen.
 
 When the song has a Canvas, the short looping video Spotify's app shows
 behind it, full-screen lyrics play it sharp on the left of the window,
-fading into the cover's moving art towards the words, and the song's
+set in a thin band of the cover's moving art with its left corners
+rounded, and fading into that art before the words begin, so they stay
+easy to read. The song's
 title, artists and progress move to the bottom left. The video keeps to
 the music: it
 pauses when the music pauses, and holds still on its first frame when your

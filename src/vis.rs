@@ -62,6 +62,8 @@ pub struct AudioTap {
     /// the window's.
     #[cfg(feature = "milkdrop")]
     pane_shm: Mutex<Option<std::sync::Arc<crate::milkdrop::shm::Ring>>>,
+    /// Whether a visualizer has asked for the sound yet.
+    asked: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for AudioTap {
@@ -78,6 +80,7 @@ impl Default for AudioTap {
             shm: Mutex::new(None),
             #[cfg(feature = "milkdrop")]
             pane_shm: Mutex::new(None),
+            asked: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -87,15 +90,31 @@ impl AudioTap {
         Arc::new(Self::default())
     }
 
+    /// Whether a visualizer has asked for the sound since the tap was made:
+    /// read a window of it, or had MilkDrop attached.
+    pub fn asked(&self) -> bool {
+        self.asked.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn note_asked(&self) {
+        self.asked.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Connects the tap to MilkDrop's shared-memory ring. `None` detaches it.
     #[cfg(feature = "milkdrop")]
     pub fn set_shm(&self, ring: Option<std::sync::Arc<crate::milkdrop::shm::Ring>>) {
+        if ring.is_some() {
+            self.note_asked();
+        }
         *self.shm.lock().unwrap_or_else(|p| p.into_inner()) = ring;
     }
 
     /// Connects the tap to the pane's ring. `None` detaches it.
     #[cfg(feature = "milkdrop")]
     pub fn set_pane_shm(&self, ring: Option<std::sync::Arc<crate::milkdrop::shm::Ring>>) {
+        if ring.is_some() {
+            self.note_asked();
+        }
         *self.pane_shm.lock().unwrap_or_else(|p| p.into_inner()) = ring;
     }
 
@@ -151,6 +170,7 @@ impl AudioTap {
     /// The `count` samples ending `lag` samples before the newest, with
     /// silence where there is less than that.
     pub fn window(&self, count: usize, lag: usize) -> Vec<f32> {
+        self.note_asked();
         let samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
         let end = samples.len().saturating_sub(lag);
         let start = end.saturating_sub(count);
@@ -1099,5 +1119,22 @@ mod tests {
             assert!(analyser.peaks()[band] >= levels[band]);
         }
         assert!(analyser.peaks()[band] < top - 0.2);
+    }
+}
+
+#[cfg(test)]
+mod asked_tests {
+    use super::AudioTap;
+
+    /// Soloist's Windows capture waits for this: nothing has asked for the
+    /// sound until a visualizer reads it.
+    #[test]
+    fn the_tap_is_asked_for_only_once_a_visualizer_reads_it() {
+        let tap = AudioTap::new();
+        tap.push(&[0.1, 0.1], 1.0);
+        tap.clear();
+        assert!(!tap.asked(), "playing and clearing ask for nothing");
+        tap.window(16, 0);
+        assert!(tap.asked());
     }
 }

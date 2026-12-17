@@ -5017,3 +5017,67 @@ mod tests {
         assert_eq!(meta.options.mipmap_mode, Some(egui::TextureFilter::Linear));
     }
 }
+
+/// A song's producers as one row of names, in `font` and `color`; a name
+/// whose producer has a Spotify profile is a link to it. Names past the
+/// room left end the row in "…". Gives the artist id of a name clicked.
+pub fn producer_row(
+    ui: &mut egui::Ui,
+    producers: &[ArtistRef],
+    font: egui::FontId,
+    color: egui::Color32,
+) -> Option<String> {
+    if producers.is_empty() {
+        return None;
+    }
+    let room = ui.available_width().max(0.0);
+    let size = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_string(), font.clone(), color)
+            .size()
+    };
+    let names: Vec<egui::Vec2> = producers
+        .iter()
+        .map(|producer| size(&producer.name))
+        .collect();
+    let comma = size(", ").x;
+    let more = size(", \u{2026}").x;
+    let width = |shown: usize| {
+        let names_width: f32 = names[..shown].iter().map(|name| name.x).sum();
+        let commas = comma * shown.saturating_sub(1) as f32;
+        names_width + commas + if shown < names.len() { more } else { 0.0 }
+    };
+    let mut shown = names.len();
+    while shown > 1 && width(shown) > room {
+        shown -= 1;
+    }
+    let height = names.iter().map(|name| name.y).fold(0.0, f32::max);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width(shown).min(room), height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |row| {
+            row.spacing_mut().item_spacing.x = 0.0;
+            let clip = row.max_rect().intersect(row.clip_rect());
+            row.set_clip_rect(clip);
+            let mut clicked = None;
+            for (index, producer) in producers[..shown].iter().enumerate() {
+                if index > 0 {
+                    theme::text(row, ", ", font.clone(), color);
+                }
+                let response = if producer.id.is_some() {
+                    theme::link(row, &producer.name, font.clone(), color)
+                } else {
+                    theme::text(row, &producer.name, font.clone(), color)
+                };
+                if response.clicked() {
+                    clicked = producer.id.clone();
+                }
+            }
+            if shown < producers.len() {
+                theme::text(row, ", \u{2026}", font.clone(), color);
+            }
+            clicked
+        },
+    )
+    .inner
+}

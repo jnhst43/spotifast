@@ -325,7 +325,10 @@ sample-rate or speaker-configuration change stops the player, and Spotifast
 restarts it.
 
 On Windows, WASAPI captures only the owned Soloist process and its children
-for the spectrum, oscilloscope and MilkDrop. It does not change the audio
+for the spectrum, oscilloscope and MilkDrop. Windows counts that capture as
+using the microphone and asks for permission, so Spotifast starts it only
+once one of them is first shown: with every visualizer off, Windows never
+asks. It does not change the audio
 output, so Soloist EQ remains unavailable. Capture failure leaves playback
 running. No virtual driver is installed on either platform and no captured
 audio is saved. The Mac playback path keeps the tap's sample rate; only the

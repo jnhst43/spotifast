@@ -183,6 +183,22 @@ fn tidy(syllables: &mut Vec<Syllable>) {
     *syllables = kept;
 }
 
+/// `syllables` without their round brackets, which backing vocals sung
+/// under their line need no more. A piece that was only a bracket hands
+/// its start to the next, so they still open when the bracket did.
+fn unbracket(syllables: &mut Vec<Syllable>) {
+    for index in 0..syllables.len() {
+        syllables[index].text.retain(|c| c != '(' && c != ')');
+        let start = syllables[index].start_ms;
+        if syllables[index].text.trim().is_empty()
+            && let Some(next) = syllables.get_mut(index + 1)
+        {
+            next.start_ms = next.start_ms.min(start);
+        }
+    }
+    tidy(syllables);
+}
+
 /// The words of `syllables` as one line of text.
 fn joined(syllables: &[Syllable]) -> String {
     let text: String = syllables
@@ -338,6 +354,37 @@ impl Lyrics {
                 .find(|next| *next > at);
             line.syllables = estimated_words(&line.text, at, next);
             line.estimated = !line.syllables.is_empty();
+        }
+        self
+    }
+
+    /// These lyrics with the ad-libs a timed line writes in parentheses, as
+    /// in "with me (She was tryna lay in wit me)", sung as its backing
+    /// vocals instead: under the line, opening as it is sung, as a source
+    /// that marks backing vocals has them. Each keeps the timing it had, the
+    /// source's or the estimate's. A line whose source gave it backing
+    /// vocals, a line all in parentheses, and words not timed one by one
+    /// stay as they are, so time the words first. Under its line, backing
+    /// vocals lose the parentheses around them, the source's too.
+    pub fn with_ad_libs_apart(mut self) -> Self {
+        for line in &mut self.lines {
+            if !line.background.is_empty() {
+                unbracket(&mut line.background);
+                continue;
+            }
+            if line.syllables.is_empty() {
+                continue;
+            }
+            let (mut words, mut ad_libs) = ad_libs_apart(&line.syllables);
+            tidy(&mut words);
+            tidy(&mut ad_libs);
+            if words.is_empty() || ad_libs.is_empty() {
+                continue;
+            }
+            unbracket(&mut ad_libs);
+            line.text = joined(&words);
+            line.syllables = words;
+            line.background = ad_libs;
         }
         self
     }
@@ -1097,6 +1144,42 @@ fn push_normalized(out: &mut String, space: &mut bool, c: char) {
         out.push(' ');
         *space = true;
     }
+}
+
+/// `syllables` parted into the words outside parentheses and those inside,
+/// each in order. A piece goes by where its first letter is; one with no
+/// letters, by the parenthesis it holds or the piece before it.
+fn ad_libs_apart(syllables: &[Syllable]) -> (Vec<Syllable>, Vec<Syllable>) {
+    let mut words = Vec::new();
+    let mut ad_libs = Vec::new();
+    let mut depth = 0_usize;
+    let mut inside_last = false;
+    for syllable in syllables {
+        let mut first_letter = None;
+        let mut parenthesis = false;
+        for c in syllable.text.chars() {
+            match c {
+                '(' => {
+                    depth += 1;
+                    parenthesis = true;
+                }
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    parenthesis = true;
+                }
+                c if first_letter.is_none() && !c.is_whitespace() => first_letter = Some(depth > 0),
+                _ => {}
+            }
+        }
+        let inside = first_letter.unwrap_or(parenthesis || inside_last);
+        inside_last = inside;
+        if inside {
+            ad_libs.push(syllable.clone());
+        } else {
+            words.push(syllable.clone());
+        }
+    }
+    (words, ad_libs)
 }
 
 /// The slowest and the quickest a line timed as a whole is taken to be
@@ -1883,6 +1966,96 @@ mod tests {
         assert!(nothing.lyrics().is_none());
     }
 
+    /// Ad-libs written in parentheses go under their line as backing vocals,
+    /// keeping their time: after the line's words where they follow them,
+    /// whether the source timed the words or they were estimated here.
+    #[test]
+    fn ad_libs_in_parentheses_are_sung_under_their_line() {
+        let estimated = Lyrics::timed(
+            vec![
+                Line::at(
+                    Some(1_000),
+                    "You was tryna lay in with me (She was tryna lay in wit me)",
+                ),
+                Line::at(Some(6_000), "But I ain't no dummy"),
+            ],
+            Source::Lrclib,
+        )
+        .unwrap()
+        .with_estimated_words()
+        .with_ad_libs_apart();
+        let line = &estimated.lines[0];
+        assert_eq!(line.text, "You was tryna lay in with me");
+        assert_eq!(line.background_text(), "She was tryna lay in wit me");
+        assert_eq!(joined(&line.syllables), line.text);
+        let words_end = line.syllables.last().unwrap().end_ms;
+        assert!(line.background[0].start_ms >= words_end);
+        assert_eq!(line.at_ms, Some(1_000));
+        assert_eq!(estimated.lines[1].text, "But I ain't no dummy");
+        assert!(estimated.lines[1].background.is_empty());
+
+        let timed = Lyrics::timed(
+            vec![
+                Line::sung(
+                    None,
+                    None,
+                    vec![
+                        syllable(0, 300, "Blame "),
+                        syllable(300, 600, "it "),
+                        syllable(600, 900, "on "),
+                        syllable(900, 1_200, "me "),
+                        syllable(1_300, 1_500, "("),
+                        syllable(1_500, 1_700, "Blame "),
+                        syllable(1_700, 1_900, "it "),
+                        syllable(1_900, 2_100, "on "),
+                        syllable(2_100, 2_400, "me)"),
+                    ],
+                    Vec::new(),
+                    false,
+                )
+                .unwrap(),
+            ],
+            Source::LrcRed,
+        )
+        .unwrap()
+        .with_ad_libs_apart();
+        let line = &timed.lines[0];
+        assert_eq!(line.text, "Blame it on me");
+        assert_eq!(line.background_text(), "Blame it on me");
+        assert_eq!(line.background[0].start_ms, 1_300);
+        assert_eq!(line.end_ms, Some(2_400));
+        assert_eq!(timed.quality(), Quality::Karaoke);
+    }
+
+    /// Only ad-libs beside other words move: a line all in parentheses, one
+    /// whose source gave it backing vocals, and untimed words stay. The
+    /// backing vocals only lose their parentheses.
+    #[test]
+    fn lines_that_are_not_words_with_ad_libs_stay_as_they_are() {
+        let lyrics = Lyrics::timed(
+            vec![
+                Line::at(Some(1_000), "(Blame it on me)"),
+                Line::sung(
+                    None,
+                    None,
+                    vec![syllable(3_000, 3_400, "Oh (yeah)")],
+                    vec![syllable(3_400, 3_800, "(ooh)")],
+                    false,
+                )
+                .unwrap(),
+            ],
+            Source::Lrclib,
+        )
+        .unwrap()
+        .with_estimated_words();
+        let apart = lyrics.clone().with_ad_libs_apart();
+        assert_eq!(apart.lines[0], lyrics.lines[0]);
+        assert_eq!(apart.lines[1].syllables, lyrics.lines[1].syllables);
+        assert_eq!(apart.lines[1].background_text(), "ooh");
+        let plain = Lyrics::timed(vec![Line::at(None, "Yeah (yeah)")], Source::Lrclib).unwrap();
+        assert_eq!(plain.clone().with_ad_libs_apart(), plain);
+    }
+
     fn syllable(start_ms: u32, end_ms: u32, text: &str) -> Syllable {
         Syllable {
             start_ms,
@@ -1992,6 +2165,53 @@ mod tests {
         assert!(lyrics.still_sung(0, 2_500));
         assert!(!lyrics.still_sung(0, 4_000));
         assert!(!lyrics.still_sung(1, 500));
+    }
+
+    /// Ad-libs the source times past the start of the next line keep their
+    /// own line lit, so they go on lighting up under it while the next
+    /// line is sung: those a source marks as backing vocals, and those it
+    /// only writes in parentheses. Under it, neither keeps its parentheses.
+    #[test]
+    fn ad_libs_sung_into_the_next_line_keep_their_line_lit() {
+        let marked = Line::sung(
+            None,
+            None,
+            vec![
+                syllable(1_000, 1_500, "Blame "),
+                syllable(1_500, 2_000, "me"),
+            ],
+            vec![syllable(2_200, 3_400, "(blame it on me)")],
+            false,
+        )
+        .unwrap();
+        let written = Line::sung(
+            None,
+            None,
+            vec![
+                syllable(1_000, 1_500, "Blame "),
+                syllable(1_500, 2_000, "me "),
+                syllable(2_200, 2_800, "(blame "),
+                syllable(2_800, 3_400, "me)"),
+            ],
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        for first in [marked, written] {
+            let lyrics = Lyrics::timed(vec![first, sung(2_500, 4_000, "Next")], Source::LrcRed)
+                .unwrap()
+                .with_ad_libs_apart();
+            assert_eq!(lyrics.lines[0].text, "Blame me");
+            assert!(!lyrics.lines[0].background.is_empty(), "ad-libs under it");
+            let under = lyrics.lines[0].background_text();
+            assert!(
+                under.starts_with("blame") && under.ends_with("me"),
+                "{under}"
+            );
+            assert_eq!(lyrics.active_line(3_000), Some(1), "the next line is sung");
+            assert!(lyrics.still_sung(0, 3_000), "its ad-libs still are");
+            assert!(!lyrics.still_sung(0, 3_400), "until they end");
+        }
     }
 
     #[test]

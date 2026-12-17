@@ -4,7 +4,7 @@ use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, pos2, 
 
 use crate::app::App;
 use crate::i18n::{gettext, ngettext, pgettext};
-use crate::model::{Action, Loadable};
+use crate::model::{Action, Loadable, Page};
 use crate::theme::{self, Icon};
 
 use super::widgets;
@@ -308,10 +308,12 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         .default_size(app.settings.lyrics_width)
         .size_range(fit.range.clone())
         .show_separator_line(false)
+        // The words run on under the floating player bar, whose frosted
+        // glass lets the coming lines glow through, and the art with them.
         .frame(
             Frame::new()
                 .fill(palette.panel)
-                .inner_margin(Margin::symmetric(12, 12)),
+                .inner_margin(Margin::same(12)),
         );
     let response = panel.show(ui, |ui| {
         // The song's art moves behind the words here too, as in full
@@ -1217,9 +1219,11 @@ fn now_playing(
     let mut lines = vec![
         egui::RichText::new(&now.title)
             .font(theme::bold(title))
+            .extra_letter_spacing(-TITLE_TRACKING * title)
             .color(Color32::WHITE),
         egui::RichText::new(&now.subtitle)
             .font(theme::regular(artists))
+            .extra_letter_spacing(-TITLE_TRACKING * 0.5 * artists)
             .color(Color32::WHITE.gamma_multiply(0.72)),
     ];
     if let Some(plays) = plays_line(app, &now) {
@@ -1229,14 +1233,44 @@ fn now_playing(
                 .color(Color32::WHITE.gamma_multiply(0.55)),
         );
     }
+    // Who produced it, by name alone, as Spotify's credits list them; a
+    // name with a Spotify profile opens it, out of full screen.
+    let producers = if now.is_episode {
+        Vec::new()
+    } else {
+        app.producers_of(&now.uri)
+    };
+    let credit = |text: &mut egui::Ui| {
+        widgets::producer_row(
+            text,
+            &producers,
+            theme::regular((artists - 2.0).max(11.0)),
+            Color32::WHITE.gamma_multiply(0.45),
+        )
+    };
+    let mut opened = None;
     if !cover_shown {
+        opened = credit(&mut text);
         lines.reverse();
     }
     for line in lines {
         text.add(egui::Label::new(line).truncate());
     }
+    if cover_shown {
+        opened = credit(&mut text);
+    }
+    if let Some(id) = opened {
+        app.actions.push(Action::SetLyricsFullscreen(false));
+        app.actions.push(Action::Open(Page::Artist(id)));
+    }
     text.min_rect().bottom()
 }
+
+/// How much tighter than Inter's own spacing the full screen title is set,
+/// as a share of its size: Inter wants it at display sizes, and it gives
+/// the title the close, clean look of Spicy Lyrics'. The artists under it
+/// take half.
+const TITLE_TRACKING: f32 = 0.022;
 
 /// How far the dark disc behind the Leave button reaches past it, in
 /// points, and how dark it is, as a black alpha out of 255.
@@ -1564,10 +1598,113 @@ fn cover_opens_immersive(app: &mut App, ui: &egui::Ui, cover: Rect, art: bool) {
 /// alpha out of 255, so the song there stays easy to read.
 const CANVAS_FOOT_SHADE: u8 = 90;
 /// How much of the window's width the Canvas takes, from the left, and how
-/// much of that it fills in full before it fades into the moving art: sharp
-/// over the left half, gone two thirds of the way across.
-const CANVAS_WIDTH: f32 = 0.66;
-const CANVAS_SOLID: f32 = 0.68;
+/// much of that it fills in full before it fades into the moving art:
+/// sharp over the left third, half faded where the words begin, and gone
+/// not far into them, so they stay easy to read.
+const CANVAS_WIDTH: f32 = 0.58;
+const CANVAS_SOLID: f32 = 0.62;
+/// How far in from the window's edges the Canvas sits, as a share of the
+/// window's height, so a thin band of the moving art shows round it and
+/// the video looks set into it. Its left corners round off as much.
+const CANVAS_INSET: f32 = 0.016;
+
+/// Where full screen plays a Canvas in the window `rect`.
+#[derive(Clone, Copy, Debug)]
+struct CanvasPlace {
+    /// The video's region, inset from the window's left, top and bottom.
+    region: Rect,
+    /// Where the video stops being solid and starts to fade.
+    solid: f32,
+    /// How round its left corners are.
+    radius: f32,
+}
+
+impl CanvasPlace {
+    fn in_window(rect: Rect) -> Self {
+        let inset = (rect.height() * CANVAS_INSET).clamp(10.0, 20.0);
+        let region = Rect::from_min_max(
+            rect.min + vec2(inset, inset),
+            pos2(
+                rect.left() + rect.width() * CANVAS_WIDTH,
+                rect.bottom() - inset,
+            ),
+        );
+        Self {
+            region,
+            solid: region.left() + region.width() * CANVAS_SOLID,
+            radius: inset,
+        }
+    }
+
+    /// How opaque the video is at `x`: whole over its solid part, fading
+    /// to nothing at its right end.
+    #[cfg(test)]
+    fn alpha_at(&self, x: f32) -> f32 {
+        if x <= self.solid {
+            1.0
+        } else {
+            ((self.region.right() - x) / (self.region.right() - self.solid)).clamp(0.0, 1.0)
+        }
+    }
+
+    /// The video as a mesh over `uv` of `texture`: its solid part with
+    /// rounded left corners, then the fade.
+    fn mesh(&self, texture: egui::TextureId, uv: Rect) -> egui::Mesh {
+        let region = self.region;
+        let uv_at = |point: egui::Pos2| {
+            pos2(
+                uv.left() + uv.width() * (point.x - region.left()) / region.width(),
+                uv.top() + uv.height() * (point.y - region.top()) / region.height(),
+            )
+        };
+        let mut video = egui::Mesh::with_texture(texture);
+        let vertex = |video: &mut egui::Mesh, point: egui::Pos2, alpha: u8| {
+            video.vertices.push(egui::epaint::Vertex {
+                pos: point,
+                uv: uv_at(point),
+                color: Color32::from_white_alpha(alpha),
+            });
+            video.vertices.len() as u32 - 1
+        };
+        // The solid part is convex, so a fan from its middle fills it.
+        let radius = self.radius.min((self.solid - region.left()) / 2.0).max(0.0);
+        let steps = 8;
+        let mut outline = vec![pos2(self.solid, region.top())];
+        let top = pos2(region.left() + radius, region.top() + radius);
+        let bottom = pos2(region.left() + radius, region.bottom() - radius);
+        for step in 0..=steps {
+            let angle = -std::f32::consts::FRAC_PI_2
+                - std::f32::consts::FRAC_PI_2 * step as f32 / steps as f32;
+            outline.push(top + radius * vec2(angle.cos(), angle.sin()));
+        }
+        for step in 0..=steps {
+            let angle =
+                std::f32::consts::PI - std::f32::consts::FRAC_PI_2 * step as f32 / steps as f32;
+            outline.push(bottom + radius * vec2(angle.cos(), angle.sin()));
+        }
+        outline.push(pos2(self.solid, region.bottom()));
+        let middle = pos2((region.left() + self.solid) / 2.0, region.center().y);
+        let centre = vertex(&mut video, middle, 255);
+        let first = vertex(&mut video, outline[0], 255);
+        let mut previous = first;
+        for point in &outline[1..] {
+            let next = vertex(&mut video, *point, 255);
+            video.add_triangle(centre, previous, next);
+            previous = next;
+        }
+        video.add_triangle(centre, previous, first);
+        // The fade, from the solid part's right edge to nothing.
+        let corners = [
+            vertex(&mut video, pos2(self.solid, region.top()), 255),
+            vertex(&mut video, pos2(self.solid, region.bottom()), 255),
+            vertex(&mut video, pos2(region.right(), region.top()), 0),
+            vertex(&mut video, pos2(region.right(), region.bottom()), 0),
+        ];
+        video.add_triangle(corners[0], corners[1], corners[2]);
+        video.add_triangle(corners[1], corners[3], corners[2]);
+        video
+    }
+}
 /// How wide the song's progress is over a Canvas, as a share of the
 /// window, and how far above the window's bottom edge it sits, in points,
 /// as low as Spicy Lyrics puts it: no player bar comes up over it.
@@ -1608,10 +1745,8 @@ fn canvas_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
         let still = crate::motion::reduced(ui.ctx());
         app.canvas_player = Some(crate::canvas::Player::new(&now.uri, video, still));
     }
-    let region = Rect::from_min_max(
-        rect.min,
-        pos2(rect.left() + rect.width() * CANVAS_WIDTH, rect.bottom()),
-    );
+    let place = CanvasPlace::in_window(rect);
+    let region = place.region;
     let Some((texture, size)) = app
         .canvas_player
         .as_mut()
@@ -1623,24 +1758,7 @@ fn canvas_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
     art_backdrop(app, ui, rect);
     let painter = ui.painter().with_clip_rect(rect);
     let uv = cover_uv(region.size(), size);
-    let mut video = egui::Mesh::with_texture(texture);
-    for (share, alpha) in [(0.0, 255), (CANVAS_SOLID, 255), (1.0, 0)] {
-        let x = region.left() + region.width() * share;
-        let u = uv.left() + uv.width() * share;
-        let color = Color32::from_white_alpha(alpha);
-        for (y, v) in [(region.top(), uv.top()), (region.bottom(), uv.bottom())] {
-            video.vertices.push(egui::epaint::Vertex {
-                pos: pos2(x, y),
-                uv: pos2(u, v),
-                color,
-            });
-        }
-    }
-    for column in [0, 2] {
-        video.add_triangle(column, column + 1, column + 2);
-        video.add_triangle(column + 1, column + 3, column + 2);
-    }
-    painter.add(video);
+    painter.add(place.mesh(texture, uv));
     let foot = Rect::from_x_y_ranges(
         rect.x_range(),
         rect.bottom() - rect.height() * 0.45..=rect.bottom(),
@@ -2548,6 +2666,61 @@ fn pause_dots(
 #[cfg(test)]
 mod tests {
     use super::{fullscreen_content_width, preferred_backdrop_art};
+
+    /// A Canvas sits a little in from the window's edges, with the moving
+    /// art showing round it, and is sharp only well left of the words: half
+    /// faded at most where they begin, so they stay easy to read.
+    #[test]
+    fn the_canvas_sits_inset_and_fades_before_the_words() {
+        use egui::{Pos2, Rect, vec2};
+        for size in [
+            vec2(1280.0, 800.0),
+            vec2(2000.0, 1118.0),
+            vec2(3840.0, 2160.0),
+        ] {
+            let window = Rect::from_min_size(Pos2::ZERO, size);
+            let place = super::CanvasPlace::in_window(window);
+            let region = place.region;
+            for gap in [
+                region.left() - window.left(),
+                region.top() - window.top(),
+                window.bottom() - region.bottom(),
+            ] {
+                assert!(
+                    (10.0..=20.0).contains(&gap),
+                    "{size:?}: a thin band, not {gap}"
+                );
+            }
+            let words = super::Stage::beside(window).words;
+            assert!(
+                place.solid < words.left(),
+                "{size:?}: sharp only left of the words"
+            );
+            let over_words = place.alpha_at(words.left());
+            assert!(
+                over_words <= 0.5,
+                "{size:?}: {over_words} where the words begin"
+            );
+            assert_eq!(place.alpha_at(region.right()), 0.0);
+
+            // The mesh covers the region, round at its left corners.
+            let mesh = place.mesh(
+                egui::TextureId::default(),
+                Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0)),
+            );
+            let bounds = mesh.calc_bounds();
+            assert!((bounds.left() - region.left()).abs() < 0.01);
+            assert!((bounds.right() - region.right()).abs() < 0.01);
+            assert!(
+                !mesh
+                    .vertices
+                    .iter()
+                    .any(|vertex| vertex.pos == region.left_top()),
+                "{size:?}: the corner is rounded off"
+            );
+            assert!(mesh.is_valid());
+        }
+    }
 
     /// The first copy of the moving art covers the whole view however it
     /// has turned, in a wide window and a tall one, so the window never

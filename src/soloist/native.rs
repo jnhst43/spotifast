@@ -178,8 +178,16 @@ mod adapter {
         let _ = output_volume;
         let state = Arc::new(state);
         let worker = state.clone();
+        let tap = config.tap.clone();
         std::thread::Builder::new().name("soloist-native-audio".into()).spawn(move || {
-            while worker.child.load(Ordering::Acquire) == 0 && !worker.stop.load(Ordering::Acquire) {
+            // Windows counts capturing another program's sound as using the
+            // microphone and asks for it, so there capture waits until a
+            // visualizer first wants the sound.
+            let waiting = || {
+                worker.child.load(Ordering::Acquire) == 0
+                    || (cfg!(target_os = "windows") && !tap.asked())
+            };
+            while waiting() && !worker.stop.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(20));
             }
             if worker.stop.load(Ordering::Acquire) { return; }

@@ -948,6 +948,8 @@ pub enum Command {
     /// Look up the looping video Spotify's app shows behind the song with
     /// this URI, its Canvas.
     Canvas(String),
+    /// Look up who Spotify's credits say produced the song with this URI.
+    Producers(String),
     /// Read Spotify's play counts for an album's songs or an artist's
     /// popular songs, by the album's or the artist's URI.
     PlayCounts {
@@ -1185,6 +1187,12 @@ pub enum Event {
     Canvas {
         uri: String,
         result: Result<Option<std::sync::Arc<[u8]>>, String>,
+    },
+    /// The producers Spotify's credits name for the song `uri`, in their
+    /// order, none when they name none, or why they could not be read.
+    Producers {
+        uri: String,
+        result: Result<Vec<crate::api::models::ArtistRef>, String>,
     },
     /// Play counts by track URI for the album or artist `uri`, or why they
     /// could not be read.
@@ -2934,6 +2942,7 @@ impl Worker {
                 Command::PlayCounts { uri, generation } => self.fetch_play_counts(uri, generation),
                 Command::AlbumRatings(uri) => self.fetch_album_ratings(uri),
                 Command::Canvas(uri) => self.fetch_canvas(uri),
+                Command::Producers(uri) => self.fetch_producers(uri),
                 Command::FriendActivity(generation) => self.fetch_friend_activity(generation),
                 Command::LoadLikedSongsCache { generation } => {
                     if let Some(account) = self.api.account() {
@@ -5128,6 +5137,38 @@ impl Worker {
             };
             if let Err(error) = &result {
                 log::debug!("No Canvas for {uri}: {error}");
+            }
+            send(uri, result);
+        });
+    }
+
+    /// Ask Spotify which producers its credits name for the song `uri`, as
+    /// its app's credits show them. It needs the playback session.
+    fn fetch_producers(&self, uri: String) {
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        let send = move |uri, result| {
+            let _ = events.send(Event::Producers { uri, result });
+            waker.wake();
+        };
+        let Some(engine) = self.engine.clone() else {
+            return send(uri, Err("Credits need playback enabled.".into()));
+        };
+        let mut cancelled = self.session.subscribe();
+        tokio::spawn(async move {
+            let read = tokio::time::timeout(
+                Duration::from_secs(20),
+                session_reads::producers(engine.session(), &uri),
+            );
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.changed() => Err("The playback session ended.".to_string()),
+                result = read => result
+                    .map_err(|_| "Spotify took too long to answer.".to_string())
+                    .and_then(|result| result.map_err(|error| format!("{error:#}"))),
+            };
+            if let Err(error) = &result {
+                log::debug!("No credits for {uri}: {error}");
             }
             send(uri, result);
         });

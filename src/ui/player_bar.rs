@@ -1,7 +1,7 @@
 //! The now-playing bar along the bottom of the window.
 
 use egui::emath::GuiRounding as _;
-use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, Vec2, pos2, vec2};
+use egui::{Align, Color32, Layout, Rect, Sense, UiBuilder, Vec2, pos2, vec2};
 
 use crate::app::{App, NowPlaying};
 use crate::i18n::gettext;
@@ -22,6 +22,10 @@ const TINT_SESSION_ID: &str = "player-bar-tint-session";
 const FLOAT_MARGIN: i8 = 10;
 const FLOAT_TOP: i8 = 4;
 const FLOAT_RADIUS: f32 = 10.0;
+/// How much of the card's own colour lies over the frosted page under it:
+/// the page's colours mix in faintly, as under Spotify's bar. Where no
+/// frosting can be drawn the card is opaque.
+const FROSTED_TINT: f32 = 0.72;
 /// Where on the card the song's colour starts to glow, as a share of its
 /// width, and how strong it is at the right end.
 const GLOW_FROM: f32 = 0.5;
@@ -60,109 +64,142 @@ pub(crate) fn end_tint_session(ctx: &egui::Context) {
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let fill = eased_fill(ui.ctx(), palette.panel, app.now_playing_tint());
-    egui::Panel::bottom("player-bar")
-        .exact_size(theme::PLAYER_BAR_HEIGHT)
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(Frame::new().fill(palette.window).inner_margin(Margin {
-            left: 16 + FLOAT_MARGIN,
-            right: 16 + FLOAT_MARGIN,
-            top: FLOAT_TOP,
-            bottom: FLOAT_MARGIN,
-        }))
-        .show(ui, |ui| {
-            let rect = ui.max_rect();
-            let now = app.now_playing();
-            // The whole bar, margins included, behind everything else.
-            let behind = rect.expand2(vec2(16.0, 0.0));
-            // The card, tinted with the song's colour, clear of the edges.
-            ui.painter().rect(
-                behind,
-                FLOAT_RADIUS,
-                fill,
-                egui::Stroke::new(1.0, palette.outline),
-                egui::StrokeKind::Inside,
-            );
-            // The song's colour glows towards the right end, as the coloured
-            // panel beside Spotify's bar shows through it: one gradient and
-            // one rounded end, nothing a frame notices.
-            if let Some(glow) = glow_colour(fill, palette.panel) {
-                let inside = behind.shrink(1.0);
-                let from = inside.left() + inside.width() * GLOW_FROM;
-                let cap = inside.right() - FLOAT_RADIUS;
-                let mut mesh = egui::Mesh::default();
-                for (x, color) in [(from, Color32::TRANSPARENT), (cap, glow)] {
-                    mesh.colored_vertex(pos2(x, inside.top()), color);
-                    mesh.colored_vertex(pos2(x, inside.bottom()), color);
-                }
-                mesh.add_triangle(0, 1, 2);
-                mesh.add_triangle(1, 3, 2);
-                ui.painter().add(mesh);
-                let round = FLOAT_RADIUS as u8 - 1;
-                ui.painter().rect_filled(
-                    Rect::from_min_max(pos2(cap, inside.top()), inside.max),
-                    egui::CornerRadius {
-                        nw: 0,
-                        sw: 0,
-                        ne: round,
-                        se: round,
-                    },
-                    glow,
-                );
-            }
-            if visualizer(app, ui, behind, now.as_ref()) {
-                theme::visualiser_frame(ui.ctx(), app.visualiser_fps());
-            }
-            // Its empty space is the visualizer's control, as Winamp's
-            // visualizer was: a click moves to the next mode. The controls
-            // drawn after it take their own clicks.
-            if app.settings.player_bar_vis_click && app.visualizers_available() {
-                let empty = ui.interact(
-                    behind,
-                    ui.scope_id().with("player-bar-visualizer"),
-                    Sense::click(),
-                );
-                // An open tooltip stays while the pointer is inside its widget's
-                // rect, and this one spans the bar: offer it only while the empty
-                // space itself is hovered, not the controls over it.
-                let empty = if empty.hovered() {
-                    empty.on_hover_text_at_pointer(gettext(
-                        app.locale,
-                        "Click to change the visualizer",
-                    ))
-                } else {
-                    empty
-                };
-                if empty.clicked() {
-                    app.actions.push(Action::CyclePlayerBarVis);
-                }
-            }
-            let width = rect.width();
-            let side = (width * 0.3).clamp(200.0, 420.0);
-            let cy = rect.center().y;
-            let left = Rect::from_min_max(rect.min, pos2(rect.left() + side, rect.bottom()));
-            let center = Rect::from_min_max(
-                pos2(rect.left() + side, rect.top()),
-                pos2(rect.right() - side, rect.bottom()),
-            );
+    // The bar floats over the page instead of taking a strip of the window:
+    // the page and the panels beside it run on to the window's foot, and the
+    // bar's own layer above them takes the pointer where it lies.
+    let window = ui.max_rect();
+    let bar = Rect::from_min_max(
+        pos2(window.left(), window.bottom() - theme::PLAYER_BAR_HEIGHT),
+        window.max,
+    );
+    let inner = Rect::from_min_max(
+        bar.min + vec2(f32::from(16 + FLOAT_MARGIN), f32::from(FLOAT_TOP)),
+        bar.max - vec2(f32::from(16 + FLOAT_MARGIN), f32::from(FLOAT_MARGIN)),
+    );
+    // A layer of its own rather than an `Area`, which would hide its first
+    // frame to measure itself and then fade in. Registering it makes it a
+    // layer the pointer can land on, above the page.
+    let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("player-bar"));
+    ui.memory_mut(|memory| {
+        memory.areas_mut().set_state(
+            layer,
+            egui::AreaState {
+                pivot_pos: Some(bar.min),
+                size: Some(bar.size()),
+                interactable: true,
+                ..Default::default()
+            },
+        );
+    });
+    let mut bar_ui = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(bar));
+    // The page under the bar takes no clicks through it.
+    bar_ui.interact(
+        bar,
+        bar_ui.scope_id().with("player-bar-ground"),
+        Sense::click(),
+    );
+    bar_ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+        bar_contents(app, ui, fill, bar);
+    });
+}
 
-            // egui's cross-axis centring is unreliable across nested layouts of
-            // mixed heights, so each region is placed in an explicit band that
-            // is sized to its content and centred on the bar's midline.
-            now_playing_block(app, ui, left, now.as_ref());
+/// The card and everything on it, laid out in `ui`'s rect.
+fn bar_contents(app: &mut App, ui: &mut egui::Ui, fill: Color32, bar: Rect) {
+    let palette = app.palette;
+    let rect = ui.max_rect();
+    let now = app.now_playing();
+    // The whole bar, margins included, behind everything else.
+    let behind = rect.expand2(vec2(16.0, 0.0));
+    // The card, tinted with the song's colour, clear of the edges, over the
+    // page under it blurred into frosted glass.
+    super::frosted::backdrop(ui.painter(), bar, behind, FLOAT_RADIUS);
+    let tint = if super::frosted::working() {
+        FROSTED_TINT
+    } else {
+        1.0
+    };
+    ui.painter().rect(
+        behind,
+        FLOAT_RADIUS,
+        fill.gamma_multiply(tint),
+        egui::Stroke::new(1.0, palette.outline),
+        egui::StrokeKind::Inside,
+    );
+    // The song's colour glows towards the right end, as the coloured
+    // panel beside Spotify's bar shows through it: one gradient and
+    // one rounded end, nothing a frame notices.
+    if let Some(glow) = glow_colour(fill, palette.panel) {
+        let inside = behind.shrink(1.0);
+        let from = inside.left() + inside.width() * GLOW_FROM;
+        let cap = inside.right() - FLOAT_RADIUS;
+        let mut mesh = egui::Mesh::default();
+        for (x, color) in [(from, Color32::TRANSPARENT), (cap, glow)] {
+            mesh.colored_vertex(pos2(x, inside.top()), color);
+            mesh.colored_vertex(pos2(x, inside.bottom()), color);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 3, 2);
+        ui.painter().add(mesh);
+        let round = FLOAT_RADIUS as u8 - 1;
+        ui.painter().rect_filled(
+            Rect::from_min_max(pos2(cap, inside.top()), inside.max),
+            egui::CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: round,
+                se: round,
+            },
+            glow,
+        );
+    }
+    if visualizer(app, ui, behind, now.as_ref()) {
+        theme::visualiser_frame(ui.ctx(), app.visualiser_fps());
+    }
+    // Its empty space is the visualizer's control, as Winamp's
+    // visualizer was: a click moves to the next mode. The controls
+    // drawn after it take their own clicks.
+    if app.settings.player_bar_vis_click && app.visualizers_available() {
+        let empty = ui.interact(
+            behind,
+            ui.scope_id().with("player-bar-visualizer"),
+            Sense::click(),
+        );
+        // An open tooltip stays while the pointer is inside its widget's
+        // rect, and this one spans the bar: offer it only while the empty
+        // space itself is hovered, not the controls over it.
+        let empty = if empty.hovered() {
+            empty.on_hover_text_at_pointer(gettext(app.locale, "Click to change the visualizer"))
+        } else {
+            empty
+        };
+        if empty.clicked() {
+            app.actions.push(Action::CyclePlayerBarVis);
+        }
+    }
+    let width = rect.width();
+    let side = (width * 0.3).clamp(200.0, 420.0);
+    let cy = rect.center().y;
+    let left = Rect::from_min_max(rect.min, pos2(rect.left() + side, rect.bottom()));
+    let center = Rect::from_min_max(
+        pos2(rect.left() + side, rect.top()),
+        pos2(rect.right() - side, rect.bottom()),
+    );
 
-            transport(app, ui, now.as_ref(), center);
+    // egui's cross-axis centring is unreliable across nested layouts of
+    // mixed heights, so each region is placed in an explicit band that
+    // is sized to its content and centred on the bar's midline.
+    now_playing_block(app, ui, left, now.as_ref());
 
-            let right_band =
-                Rect::from_min_size(pos2(rect.right() - side, cy - 15.0), vec2(side, 30.0));
-            let mut right_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(right_band)
-                    .layout(Layout::right_to_left(Align::Center)),
-            );
-            let transport_right = center.center().x + transport_width() / 2.0;
-            extras(app, &mut right_ui, now.as_ref(), transport_right);
-        });
+    transport(app, ui, now.as_ref(), center);
+
+    let right_band = Rect::from_min_size(pos2(rect.right() - side, cy - 15.0), vec2(side, 30.0));
+    let mut right_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(right_band)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    let transport_right = center.center().x + transport_width() / 2.0;
+    extras(app, &mut right_ui, now.as_ref(), transport_right);
 }
 
 /// Draws the chosen spectrum or waveform of the song playing on this
@@ -577,6 +614,13 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     let heart_width = if now.is_episode { 0.0 } else { 42.0 };
     let text_left = cover_rect.right() + 12.0;
     let text_width = (region.right() - text_left - heart_width).max(40.0);
+    // Who produced the song, by name alone, under its artists.
+    let producers = if now.is_episode {
+        Vec::new()
+    } else {
+        app.producers_of(&now.uri)
+    };
+    let producers_color = palette.secondary.gamma_multiply(0.7);
     let displayed_text_width: f32 = {
         let title =
             ui.painter()
@@ -586,9 +630,27 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             theme::regular(12.0),
             palette.secondary,
         );
-        title.size().x.max(subtitle.size().x).min(text_width)
+        let names: Vec<&str> = producers
+            .iter()
+            .map(|producer| producer.name.as_str())
+            .collect();
+        let producers = ui
+            .painter()
+            .layout_no_wrap(names.join(", "), theme::regular(11.0), producers_color)
+            .size()
+            .x;
+        title
+            .size()
+            .x
+            .max(subtitle.size().x)
+            .max(producers)
+            .min(text_width)
     };
-    let info_rect = Rect::from_min_size(pos2(text_left, cy - 18.0), vec2(text_width, 36.0));
+    let info_height = if producers.is_empty() { 36.0 } else { 50.0 };
+    let info_rect = Rect::from_min_size(
+        pos2(text_left, cy - info_height / 2.0),
+        vec2(text_width, info_height),
+    );
 
     let mut text_ui = ui.new_child(
         UiBuilder::new()
@@ -638,6 +700,15 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             }
         }
     });
+    // A producer with a Spotify profile opens it.
+    if let Some(id) = super::widgets::producer_row(
+        &mut text_ui,
+        &producers,
+        theme::regular(11.0),
+        producers_color,
+    ) {
+        app.actions.push(Action::Open(Page::Artist(id)));
+    }
     if responses
         .iter()
         .any(|response| response.drag_started_by(egui::PointerButton::Primary))

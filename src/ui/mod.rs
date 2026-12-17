@@ -7,6 +7,7 @@ pub mod collection;
 pub(crate) mod devices;
 mod dialogs;
 pub(crate) mod friends;
+mod frosted;
 pub mod home;
 mod karaoke;
 mod keys;
@@ -411,6 +412,9 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                                 Page::Settings => settings::show(app, ui),
                             }
                         });
+                    // Room to scroll the page's end clear of the player bar
+                    // floating over it.
+                    ui.add_space(theme::PLAYER_BAR_HEIGHT);
                     if app.dialog.is_none() && !app.show_devices {
                         keys::scroll_page(ui);
                     }

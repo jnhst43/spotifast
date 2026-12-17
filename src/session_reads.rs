@@ -2265,8 +2265,172 @@ fn canvas_video(response: &[u8], uri: &str) -> Option<Option<String>> {
     Some(None)
 }
 
+/// The producers Spotify's credits name for the song `uri`, as its app's
+/// credits view reads them, in their order; none when Spotify has no
+/// credits for it.
+pub async fn producers(
+    session: &Session,
+    uri: &str,
+) -> anyhow::Result<Vec<crate::api::models::ArtistRef>> {
+    let Some(id) = uri
+        .strip_prefix("spotify:track:")
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
+    else {
+        return Ok(Vec::new());
+    };
+    let endpoint = format!("/track-credits-view/v0/experimental/{id}/credits");
+    let answer = session
+        .spclient()
+        .request_as_json(&reqwest::Method::GET, &endpoint, None, None)
+        .await;
+    match answer {
+        Ok(bytes) => {
+            let json: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow::anyhow!("Spotify's credits answer is malformed"))?;
+            let names = producers_in(&json);
+            // The roles' titles say what the answer held, never its names.
+            let roles: Vec<&str> = json
+                .get("roleCredits")
+                .and_then(|roles| roles.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|role| role.get("roleTitle").and_then(|title| title.as_str()))
+                .collect();
+            log::info!(
+                "spotify credits {uri}: {} producers, {} with a profile, roles {roles:?}",
+                names.len(),
+                names
+                    .iter()
+                    .filter(|producer| producer.id.is_some())
+                    .count()
+            );
+            Ok(names)
+        }
+        Err(error) if error.kind == ErrorKind::NotFound => {
+            log::info!("spotify credits {uri}: not found");
+            Ok(Vec::new())
+        }
+        Err(error) => Err(anyhow::anyhow!("spotify credits: {error}")),
+    }
+}
+
+/// Whether `role` names producing: a word of it starts "produ", as
+/// "Producers", "producer", "Produktion" and "Produzent" do.
+fn producing(role: &str) -> bool {
+    role.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.to_lowercase().starts_with("produ"))
+}
+
+/// The producers a credits answer lists, each once, in order: the artists
+/// of a role titled for producing, and any other artist whose own roles
+/// there say producer. One with a Spotify profile carries its artist id,
+/// from whichever of their credits gives it.
+fn producers_in(json: &serde_json::Value) -> Vec<crate::api::models::ArtistRef> {
+    let mut names: Vec<crate::api::models::ArtistRef> = Vec::new();
+    let roles = json
+        .get("roleCredits")
+        .and_then(|roles| roles.as_array())
+        .into_iter()
+        .flatten();
+    for role in roles {
+        let titled = role
+            .get("roleTitle")
+            .and_then(|title| title.as_str())
+            .is_some_and(producing);
+        let artists = role
+            .get("artists")
+            .and_then(|artists| artists.as_array())
+            .into_iter()
+            .flatten();
+        for artist in artists {
+            let produced = titled
+                || artist
+                    .get("subroles")
+                    .and_then(|subroles| subroles.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|subrole| subrole.as_str())
+                    .any(producing);
+            let name = artist
+                .get("name")
+                .and_then(|name| name.as_str())
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let Some(name) = name.filter(|_| produced) else {
+                continue;
+            };
+            let id = artist
+                .get("uri")
+                .and_then(|uri| uri.as_str())
+                .and_then(|uri| uri.strip_prefix("spotify:artist:"))
+                .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
+                .map(str::to_string);
+            let uri = id.as_ref().map(|id| format!("spotify:artist:{id}"));
+            match names.iter_mut().find(|known| known.name == name) {
+                Some(known) => {
+                    if known.id.is_none() {
+                        known.id = id;
+                        known.uri = uri;
+                    }
+                }
+                None => names.push(crate::api::models::ArtistRef {
+                    id,
+                    name: name.to_string(),
+                    uri,
+                }),
+            }
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// The producers come from the credits' Producers role, and from any
+    /// artist another role calls a producer, once each and in order;
+    /// performers and writers stay out.
+    #[test]
+    fn the_credits_name_their_producers() {
+        let json = serde_json::json!({
+            "trackUri": "spotify:track:a",
+            "roleCredits": [
+                {"roleTitle": "Performers", "artists": [
+                    {"name": "Singer", "subroles": ["main artist"]},
+                    {"name": "Beatmaker", "subroles": ["main artist", "producer"]}
+                ]},
+                {"roleTitle": "Writers", "artists": [
+                    {"name": "Writer", "subroles": ["composer", "lyricist"]}
+                ]},
+                {"roleTitle": "Producers", "artists": [
+                    {"name": "First Producer", "subroles": ["producer"],
+                     "uri": "spotify:artist:first1"},
+                    {"name": "Beatmaker", "subroles": ["producer"], "uri": "spotify:artist:beat1"},
+                    {"name": "  ", "subroles": ["producer"]},
+                    {"name": "Co Producer", "subroles": ["co-producer"], "uri": ""}
+                ]}
+            ]
+        });
+        let producers = producers_in(&json);
+        let names: Vec<&str> = producers
+            .iter()
+            .map(|producer| producer.name.as_str())
+            .collect();
+        assert_eq!(names, ["Beatmaker", "First Producer", "Co Producer"]);
+        // A producer with a Spotify profile links to it, from whichever of
+        // their credits gives it; an empty link is none.
+        assert_eq!(producers[0].id.as_deref(), Some("beat1"));
+        assert_eq!(producers[1].id.as_deref(), Some("first1"));
+        assert_eq!(producers[1].uri.as_deref(), Some("spotify:artist:first1"));
+        assert_eq!(producers[2].id, None);
+        let german = serde_json::json!({"roleCredits": [
+            {"roleTitle": "Produktion", "artists": [{"name": "Jemand"}]}
+        ]});
+        assert_eq!(producers_in(&german)[0].name, "Jemand");
+        assert!(producers_in(&serde_json::json!({"roleCredits": []})).is_empty());
+        assert!(producers_in(&serde_json::json!({})).is_empty());
+        assert!(!producing("Reproduction"));
+    }
 
     #[test]
     fn only_queue_entries_without_a_name_are_looked_up() {

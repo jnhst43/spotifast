@@ -88,6 +88,8 @@ const DEVICE_FAILURE_FRESH: Duration = Duration::from_secs(30);
 /// Match other interface animations: one frame at 60 Hz.
 const TOAST_FRAME: Duration = Duration::from_millis(16);
 const OPTIMISTIC_HOLD: Duration = Duration::from_millis(2500);
+/// How many songs' producers are kept before they are all asked again.
+const PRODUCERS_KEPT: usize = 200;
 /// How long a cover whose colour could not be read waits to be asked again,
 /// doubling after each failure, and how many times it is read in all.
 const ACCENT_RETRY: Duration = Duration::from_secs(5);
@@ -774,6 +776,8 @@ pub struct App {
     pub lyrics_fullscreen: Option<bool>,
     /// The Canvas video of the song looked up last, by its URI: an MP4 file.
     pub canvases: HashMap<String, Loadable<Option<std::sync::Arc<[u8]>>>>,
+    /// Who Spotify's credits say produced each song looked up, by its URI.
+    pub producers: HashMap<String, Loadable<Vec<ArtistRef>>>,
     /// The Canvas playing behind full screen lyrics.
     pub canvas_player: Option<crate::canvas::Player>,
     pub lyrics_fullscreen_seen: bool,
@@ -830,6 +834,11 @@ pub struct App {
     /// The mode to return the window to when the app closed in
     /// fullscreen lyrics.
     session_lyrics_fullscreen_from: Option<crate::settings::WindowMode>,
+    /// Set by `attach` for the window's first frame, which settles its mode:
+    /// eframe says whether it restored the window full screen only once a
+    /// frame begins, after the app is made. Holds what
+    /// `session_lyrics_fullscreen_from` held.
+    window_mode_pending: Option<Option<crate::settings::WindowMode>>,
     /// Where the open dialog drew itself, so its own layout can be held
     /// to the window it has to fit inside.
     pub dialog_rect: Option<egui::Rect>,
@@ -1540,6 +1549,7 @@ impl App {
             friends_generation: 0,
             lyrics_fullscreen: None,
             canvases: HashMap::new(),
+            producers: HashMap::new(),
             canvas_player: None,
             lyrics_fullscreen_seen: false,
             lyrics_fullscreen_restoring: None,
@@ -1572,6 +1582,7 @@ impl App {
                 maximized: session.window_maximized,
             },
             session_lyrics_fullscreen_from: session.lyrics_fullscreen_from,
+            window_mode_pending: None,
             dialog_rect: None,
             milkdrop_pos: session.milkdrop_pos,
             #[cfg(feature = "milkdrop")]
@@ -1754,6 +1765,7 @@ impl App {
         // come back with no title bar and nothing in the app to leave it
         // (#1127).
         let lyrics_left = self.session_lyrics_fullscreen_from.take();
+        self.window_mode_pending = None;
         if self.settings.winamp_window {
             // The mini player sizes itself; the big window's geometry
             // waits here for its return. eframe may have restored the big
@@ -1768,6 +1780,20 @@ impl App {
             }
             return;
         }
+        // Whether eframe restored the window full screen is known only on
+        // its first frame: the app is made before the window reports it.
+        self.window_mode_pending = Some(lyrics_left);
+    }
+
+    /// The window's first frame: returns a window eframe restored full
+    /// screen, with no fullscreen lyrics showing, to the mode `attach` chose.
+    fn settle_window_mode(&mut self, ctx: &egui::Context) {
+        let Some(lyrics_left) = self.window_mode_pending.take() else {
+            return;
+        };
+        if self.lyrics_fullscreen.is_some() {
+            return;
+        }
         let restored_full_screen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
         let lyrics_left = lyrics_left.or_else(|| {
             (STARTS_WINDOWED && restored_full_screen).then(crate::settings::WindowMode::default)
@@ -1780,6 +1806,17 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
         }
+    }
+
+    /// Windows: the window is full screen with no fullscreen lyrics to
+    /// explain it, as an older version could leave it. Nothing on screen
+    /// leaves that, so Escape does.
+    pub(crate) fn stranded_full_screen(&self, ctx: &egui::Context) -> bool {
+        cfg!(windows)
+            && self.lyrics_fullscreen.is_none()
+            && self.lyrics_fullscreen_restoring.is_none()
+            && !self.settings.winamp_window
+            && ctx.input(|input| input.viewport().fullscreen == Some(true))
     }
 
     /// The textures of the skin and its pane belong to the last window.
@@ -2638,7 +2675,19 @@ impl App {
             _ => remote.state.is_playing,
         };
         let position = match self.pending_remote_position {
-            Some((position, at)) if at.elapsed() < OPTIMISTIC_HOLD => position,
+            // The device plays on while Spotify confirms the seek, Soloist's
+            // as much as any, so the place sent moves on with the song: the
+            // lyrics light what is already sung from the first frame.
+            Some((position, at)) if at.elapsed() < OPTIMISTIC_HOLD => {
+                if playing {
+                    let elapsed = at.elapsed().as_millis() as u32;
+                    position
+                        .saturating_add(elapsed)
+                        .min(item.duration_ms().max(position))
+                } else {
+                    position
+                }
+            }
             _ => {
                 let base = remote.state.progress_ms.unwrap_or(0);
                 if remote.state.is_playing {
@@ -3277,14 +3326,16 @@ impl App {
                 },
                 Event::Lyrics { uri, result } => {
                     if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
-                        self.lyrics = match result {
-                            // Lines timed only as a whole fill word by word
-                            // too, from timing estimated here.
-                            Ok(found) => Loadable::Loaded(
-                                found.map(crate::lyrics::Lyrics::with_estimated_words),
-                            ),
-                            Err(error) => self.lyrics_failed(error, Instant::now()),
-                        };
+                        self.lyrics =
+                            match result {
+                                // Lines timed only as a whole fill word by word
+                                // too, from timing estimated here, and ad-libs
+                                // in parentheses go under their line.
+                                Ok(found) => Loadable::Loaded(found.map(|lyrics| {
+                                    lyrics.with_estimated_words().with_ad_libs_apart()
+                                })),
+                                Err(error) => self.lyrics_failed(error, Instant::now()),
+                            };
                     }
                 }
                 Event::PlaylistCache {
@@ -3352,6 +3403,15 @@ impl App {
                     // A song played on since keeps its own.
                     if self.canvases.contains_key(&uri) {
                         self.canvases.insert(uri, read);
+                    }
+                }
+                Event::Producers { uri, result } => {
+                    if self.producers.contains_key(&uri) {
+                        let read = match result {
+                            Ok(names) => Loadable::Loaded(names),
+                            Err(error) => Loadable::Failed(error),
+                        };
+                        self.producers.insert(uri, read);
                     }
                 }
                 Event::AlbumRatings { uri, result } => {
@@ -8474,6 +8534,31 @@ impl App {
         }
     }
 
+    /// Looks up who produced the song `uri` once, while online. Songs played
+    /// again keep theirs, up to `PRODUCERS_KEPT` of them.
+    fn request_producers(&mut self, uri: &str) {
+        if self.network_reachable
+            && uri.starts_with("spotify:track:")
+            && !self.producers.contains_key(uri)
+        {
+            if self.producers.len() >= PRODUCERS_KEPT {
+                self.producers.clear();
+            }
+            self.producers.insert(uri.to_string(), Loadable::Loading);
+            self.backend.send(Command::Producers(uri.to_string()));
+        }
+    }
+
+    /// The producers Spotify's credits name for the song `uri`, once they
+    /// are here; asks for them the first time.
+    pub fn producers_of(&mut self, uri: &str) -> Vec<ArtistRef> {
+        self.request_producers(uri);
+        match self.producers.get(uri) {
+            Some(Loadable::Loaded(producers)) => producers.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Looks up the ratings of the album `uri` once, and again on a visit a
     /// minute after a look that failed. Nothing is asked while offline.
     pub fn request_album_ratings(&mut self, uri: &str) {
@@ -11905,8 +11990,53 @@ impl App {
         self.resume_load = expected;
     }
 
+    /// Play pressed while a phone, tablet or another computer holds a paused
+    /// song, and no other device was picked: the song carries on with this
+    /// computer's Soloist, where the other device left it. Spotify's own app
+    /// would wake that device instead, which a phone that has gone quiet
+    /// ignores. Speakers and TVs, and a device picked in the device picker,
+    /// still get the Play.
+    fn continue_here(&mut self) -> bool {
+        if !self.settings.soloist_enabled || self.soloist_waiting() {
+            return false;
+        }
+        let Some(soloist) = self.soloist_device_id.clone() else {
+            return false;
+        };
+        if self
+            .selected_device
+            .as_ref()
+            .is_some_and(|selected| *selected != soloist)
+        {
+            return false;
+        }
+        let paused_elsewhere = self.remote_elsewhere().is_some_and(|remote| {
+            let device = remote.state.device.as_ref();
+            let personal = device.is_some_and(|device| {
+                matches!(
+                    device.kind.to_ascii_lowercase().as_str(),
+                    "smartphone" | "tablet" | "computer"
+                )
+            });
+            personal
+                && !remote.state.is_playing
+                && remote.state.item.is_some()
+                && device.and_then(|device| device.id.as_deref()) != Some(soloist.as_str())
+        });
+        if !paused_elsewhere {
+            return false;
+        }
+        self.transfer_remote(soloist, true);
+        self.optimistic_playing = Some((true, Instant::now()));
+        self.poll_remote_soon();
+        true
+    }
+
     fn toggle_play(&mut self) {
         let playing = self.now_playing().map(|now| now.playing);
+        if playing != Some(true) && self.continue_here() {
+            return;
+        }
         match self.target() {
             Target::Local => {
                 if self.local.is_active() {
@@ -14355,6 +14485,9 @@ impl App {
                     self.request_lyrics();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                 } else if !fullscreen {
+                    if self.stranded_full_screen(ctx) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
                     self.leave_lyrics_fullscreen(ctx);
                 }
             }
@@ -15903,6 +16036,7 @@ impl App {
         } else {
             self.scrolling.apply(ctx);
         }
+        self.settle_window_mode(ctx);
         if self.lyrics_fullscreen_restoring.is_some()
             && self.lyrics_fullscreen_restoring == ctx.input(|input| input.viewport().fullscreen)
             && (!self.lyrics_restore_maximized
@@ -20945,7 +21079,9 @@ mod tests {
 
     /// Closing the app in fullscreen lyrics leaves eframe to restore the
     /// window full screen without them, and on Windows nothing else could
-    /// leave it. The next start returns it to the mode the lyrics came from.
+    /// leave it. The next start returns it to the mode the lyrics came from,
+    /// on the window's first frame: eframe makes the app before the window
+    /// can say it is full screen.
     #[test]
     fn a_window_closed_in_fullscreen_lyrics_returns_to_its_previous_mode() {
         use crate::settings::WindowMode;
@@ -20978,13 +21114,15 @@ mod tests {
             app.session_lyrics_fullscreen_from = left;
 
             let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            app.attach(&ctx);
             let mut raw_input = egui::RawInput::default();
             raw_input
                 .viewports
                 .entry(egui::ViewportId::ROOT)
                 .or_default()
                 .fullscreen = Some(true);
-            let mut output = ctx.run_ui(raw_input, |_ui| app.attach(&ctx));
+            let mut output = ctx.run_ui(raw_input, |ui| app.frame_ui(ui));
             output.textures_delta.clear();
             let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
             let modes: Vec<_> = commands
@@ -30271,6 +30409,56 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A window full screen with no lyrics, as an older version could leave
+    /// it, has nothing on screen to leave it by. On Windows Escape does, and
+    /// nothing else takes it out of full screen meanwhile.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn escape_leaves_a_full_screen_window_with_no_lyrics() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        crate::demo::populate(&mut app);
+        let mut pass = |full_screen: bool, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1240.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .fullscreen = Some(full_screen);
+            let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    egui::ViewportCommand::Fullscreen(value) => Some(*value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pass(false, Vec::new()), Vec::<bool>::new());
+        assert_eq!(pass(true, Vec::new()), Vec::<bool>::new());
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let expected = if cfg!(windows) { vec![false] } else { vec![] };
+        assert_eq!(pass(true, vec![escape]), expected);
+        assert_eq!(app.lyrics_fullscreen, None);
+        app.backend.shutdown();
+    }
+
     #[test]
     fn closing_lyrics_leaves_fullscreen() {
         let mut app = headless_app();
@@ -30360,6 +30548,40 @@ mod tests {
             [Action::TogglePlay, Action::Next, Action::Seek(45_000)]
         ));
         assert!(notch::drain_commands().is_empty());
+    }
+
+    /// Soloist and other remote devices play on while Spotify confirms a
+    /// seek, so the place held moves on with the song. Before, it stood at
+    /// the line clicked until the hold ended, and the lyrics with it.
+    #[test]
+    fn a_held_remote_seek_moves_on_with_the_song() {
+        let mut app = headless_app();
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                device: Some(Device {
+                    id: Some("spotify-app".into()),
+                    ..Default::default()
+                }),
+                item: Some(PlayableItem::Track(Track {
+                    uri: "spotify:track:song".into(),
+                    duration_ms: 180_000,
+                    ..Default::default()
+                })),
+                progress_ms: Some(10_000),
+                is_playing: true,
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.pending_remote_position = Some((95_000, Instant::now() - Duration::from_millis(1_500)));
+        let position = app.now_playing().expect("now playing").position_ms;
+        assert!((96_500..97_500).contains(&position), "{position}");
+
+        // Paused, it stays at the place sent.
+        app.remote.as_mut().unwrap().state.is_playing = false;
+        app.optimistic_playing = None;
+        assert_eq!(app.now_playing().map(|now| now.position_ms), Some(95_000));
+        app.backend.shutdown();
     }
 
     #[test]
@@ -38586,6 +38808,57 @@ mod tests {
                 ),
                 "{at_click} {at_transfer}: {transfers:?}"
             );
+            app.backend.shutdown();
+        }
+    }
+
+    /// Play pressed while a phone or another computer holds a paused song
+    /// carries it on with this computer's Soloist, where it was left,
+    /// instead of asking a phone that may have gone quiet. A speaker, and a
+    /// device picked in the device picker, still get the Play.
+    #[test]
+    fn play_carries_a_song_paused_on_a_phone_on_here() {
+        for (kind, picked, here) in [
+            ("Smartphone", None, true),
+            ("Computer", None, true),
+            ("Smartphone", Some("own"), true),
+            ("Speaker", None, false),
+            ("Smartphone", Some("phone"), false),
+        ] {
+            let mut app = test_app("continue-here");
+            app.settings.soloist_enabled = true;
+            app.soloist_status = crate::soloist::Status::Ready {
+                name: "Spotifast Soloist (specific)".into(),
+                version: "test".into(),
+                expires: u64::MAX,
+            };
+            app.soloist_device_id = Some("own".into());
+            app.selected_device = picked.map(String::from);
+            app.remote = Some(RemoteSnapshot {
+                state: PlaybackState {
+                    device: Some(Device {
+                        id: Some("phone".into()),
+                        kind: kind.into(),
+                        ..Default::default()
+                    }),
+                    item: Some(PlayableItem::Track(Track {
+                        uri: "spotify:track:song".into(),
+                        ..Default::default()
+                    })),
+                    progress_ms: Some(5_000),
+                    is_playing: false,
+                    ..Default::default()
+                },
+                received_at: Instant::now(),
+            });
+            app.backend.take_transfer_requests();
+            app.toggle_play();
+            let transfers = app.backend.take_transfer_requests();
+            let carried = matches!(
+                transfers.as_slice(),
+                [ApiRequest::Transfer { device_id, play: true }] if device_id == "own"
+            );
+            assert_eq!(carried, here, "{kind} {picked:?}: {transfers:?}");
             app.backend.shutdown();
         }
     }

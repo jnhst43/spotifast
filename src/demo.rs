@@ -7171,6 +7171,54 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// The player bar floats on a layer above the page, its card frosted
+    /// glass: the blur is asked for first, under the whole bar, and without
+    /// a GL painter to draw it the card stays opaque.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn the_player_bar_floats_over_a_frosted_backdrop() {
+        let (ctx, mut app) = accessible_app("player-bar-frosted");
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| crate::ui::player_bar::show(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(0.0, 800.0 - crate::theme::PLAYER_BAR_HEIGHT),
+            egui::pos2(1280.0, 800.0),
+        );
+        let layer: Vec<_> = output
+            .shapes
+            .iter()
+            .filter(|clipped| clipped.shape.visual_bounding_rect().intersects(bar))
+            .collect();
+        let first = layer.first().expect("the bar draws");
+        match &first.shape {
+            egui::Shape::Callback(callback) => assert_eq!(callback.rect, bar),
+            other => panic!("the frosting comes first, not {other:?}"),
+        }
+        // No GL drew a blur, so the card hides the page entirely.
+        let card = layer
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.corner_radius.nw > 0 && rect.rect.width() > 1000.0 =>
+                {
+                    Some(rect.fill)
+                }
+                _ => None,
+            })
+            .expect("the card");
+        assert_eq!(card.a(), 255);
+        app.backend.shutdown();
+    }
+
     /// A click on the player bar's empty space moves the visualizer to its
     /// next mode, and a click on a control does not.
     #[cfg(feature = "demo")]
@@ -9807,6 +9855,166 @@ mod tests {
             }
             app.backend.shutdown();
         }
+    }
+
+    /// The producers Spotify's credits name show by name alone where the
+    /// song does: under its plays in full screen, and under its artists in
+    /// the player bar. A name with a Spotify profile opens it, and the title
+    /// above is set tight.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn the_producers_show_under_the_song() {
+        let names = ["First Producer", "Second Producer"];
+        fn spacing(shapes: &[egui::epaint::ClippedShape], wanted: &str) -> Option<f32> {
+            fn walk(shape: &egui::epaint::Shape, wanted: &str) -> Option<f32> {
+                match shape {
+                    egui::epaint::Shape::Text(text) if text.galley.job.text == wanted => text
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|section| section.format.extra_letter_spacing),
+                    egui::epaint::Shape::Vec(shapes) => {
+                        shapes.iter().find_map(|shape| walk(shape, wanted))
+                    }
+                    _ => None,
+                }
+            }
+            shapes
+                .iter()
+                .find_map(|clipped| walk(&clipped.shape, wanted))
+        }
+        let find = |shapes: &[egui::epaint::ClippedShape], wanted: &str| {
+            fn texts(shape: &egui::epaint::Shape, found: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => found.push((
+                        text.galley.job.text.clone(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    egui::epaint::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|shape| texts(shape, found));
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            shapes
+                .iter()
+                .for_each(|clipped| texts(&clipped.shape, &mut found));
+            found
+                .into_iter()
+                .find(|(text, _)| text == wanted)
+                .map(|(_, rect)| rect)
+        };
+        let surface = "lyrics-fullscreen-view";
+        let (ctx, mut app) = accessible_app("producers-under-the-song");
+        apply_flags(&mut app, None, Some(surface));
+        let now = app.now_playing().expect("a song plays");
+        app.producers.insert(
+            now.uri.clone(),
+            Loadable::Loaded(vec![
+                crate::api::models::ArtistRef {
+                    id: Some("producer1".into()),
+                    name: names[0].into(),
+                    uri: Some("spotify:artist:producer1".into()),
+                },
+                crate::api::models::ArtistRef {
+                    name: names[1].into(),
+                    ..Default::default()
+                },
+            ]),
+        );
+        let mut shapes = Vec::new();
+        for frame in 0..30 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(f64::from(frame) / 30.0),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.frame_ui(ui),
+            );
+            output.textures_delta.clear();
+            shapes = output.shapes;
+        }
+        let title = find(&shapes, &now.title).expect("the title shows");
+        assert!(
+            spacing(&shapes, &now.title).is_some_and(|spacing| spacing < 0.0),
+            "the title is set tight"
+        );
+        let first = find(&shapes, names[0]).expect("the producers show in full screen");
+        let second = find(&shapes, names[1]).expect("every producer shows");
+        assert!(second.left() > first.right(), "{second:?} after {first:?}");
+        let credit = first.union(second);
+        assert!(credit.top() > title.bottom(), "{credit:?} under {title:?}");
+        // Lined up with the title: centred under a cover, or on the left
+        // over a Canvas.
+        let lined_up = (credit.center().x - title.center().x).abs() < 2.0
+            || (credit.left() - title.left()).abs() < 2.0;
+        assert!(lined_up, "{credit:?} lined up with {title:?}");
+
+        // The producer with a profile opens it, out of full screen: the
+        // pointer comes over it, which shows the controls, then clicks.
+        app.actions.clear();
+        let click = first.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: click,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for frame in 0..12 {
+            let events = match frame {
+                0 => vec![egui::Event::PointerMoved(click)],
+                11 => vec![press(true), press(false)],
+                _ => Vec::new(),
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(2.0 + f64::from(frame) / 30.0),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.frame_ui(ui),
+            );
+            output.textures_delta.clear();
+        }
+        // The frame carried the click out: full screen is left, and the
+        // producer's page is open.
+        assert!(
+            matches!(app.page(), crate::model::Page::Artist(id) if id == "producer1"),
+            "{:?}",
+            app.page()
+        );
+        assert!(app.lyrics_fullscreen.is_none(), "full screen is left");
+        apply_flags(&mut app, None, Some(surface));
+
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| crate::ui::player_bar::show(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        let artists = find(&output.shapes, &now.artists[0].name).expect("the artists show");
+        let credit = find(&output.shapes, names[0]).expect("the producers show in the bar");
+        assert!(
+            credit.top() >= artists.bottom(),
+            "{credit:?} under {artists:?}"
+        );
+        assert!(credit.bottom() <= 800.0);
+        app.backend.shutdown();
     }
 
     /// Full screen puts the cover and the lyrics side by side as one centred
@@ -14156,10 +14364,12 @@ mod tests {
                     };
                     let side = rect(&format!("{panel}-panel"));
                     let library = rect("sidebar");
-                    let player = rect("player-bar");
                     assert_eq!(side.top(), library.top(), "{panel} at {width} in {theme}");
                     assert_eq!(side.top(), 0.0, "{panel} must start at the window top");
-                    assert_eq!(side.bottom(), player.top());
+                    // Both run on to the window's foot, under the player
+                    // bar floating over them.
+                    assert_eq!(side.bottom(), 800.0, "{panel} at {width} in {theme}");
+                    assert_eq!(library.bottom(), 800.0);
                     let search = ctx
                         .read_response(egui::Id::unique("global-search"))
                         .unwrap();
