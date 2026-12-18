@@ -32,8 +32,12 @@ use std::sync::Mutex;
 /// The version this build is.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The GitHub repository whose releases this build updates from: this
+/// fork's, so a release of the original never replaces its features.
+const REPOSITORY: &str = "jnhst43/spotifast";
+
 /// Where the release files are.
-const DOWNLOADS: &str = "https://github.com/crmne/spotifast/releases/download";
+const DOWNLOADS: &str = "https://github.com/jnhst43/spotifast/releases/download";
 
 type UpdaterCache = Mutex<Option<(crate::settings::ProxyConfig, Updater)>>;
 static UPDATER: UpdaterCache = Mutex::new(None);
@@ -52,7 +56,7 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
     // next one.
     appimage: true,
     ..UpdateConfig::new(
-        "crmne/spotifast",
+        REPOSITORY,
         "Spotifast",
         "spotifast",
         env!("CARGO_PKG_VERSION"),
@@ -699,7 +703,7 @@ mod tests {
         assert_eq!(
             flatpak.download(),
             Some(
-                "https://github.com/crmne/spotifast/releases/download/v0.18.0/spotifast-v0.18.0-x86_64.flatpak"
+                "https://github.com/jnhst43/spotifast/releases/download/v0.18.0/spotifast-v0.18.0-x86_64.flatpak"
             )
         );
         assert_eq!(
