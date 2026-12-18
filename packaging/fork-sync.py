@@ -77,33 +77,33 @@ def bump(upstream_toml: Path) -> None:
     print(version)
 
 
-NOTES = """SpotiFast mit Karaoke-Lyrics, Canvas-Videos und mehr. Ein Fork von [Spotifast](https://github.com/crmne/spotifast) von crmne.
+NOTES = """SpotiFast with karaoke lyrics, Canvas videos and more. A fork of [Spotifast](https://github.com/crmne/spotifast) by crmne.
 
-Diese Version hat die Automatik gebaut: Sie übernimmt die Änderungen des Originals. Wo das Original dieselben Stellen geändert hat wie dieser Fork, bleibt die Fassung des Forks, damit Karaoke, Canvas, Produzenten, Abspielzahlen und Ratings erhalten bleiben. Veröffentlicht wird nur, wenn alle Tests bestehen.
+The automation built this version: it takes in what changed in the original. Where the original changed the same lines as this fork, the fork's version stays, so karaoke, Canvas, producers, play counts and ratings keep working. It publishes only when every test passes.
 
-### Vom Original übernommen
+### From the original
 
 {changes}
 
-### Installation (Windows)
+### Installing (Windows)
 
-Wer SpotiFast ab Version 0.18.2 hat, bekommt diese Version von selbst: Die App lädt sie im Hintergrund und installiert sie beim nächsten Start.
+If you have SpotiFast 0.18.2 or later, this version comes on its own: the app downloads it in the background and installs it the next time it starts.
 
-Neu installieren:
+For a new install:
 
-1. Unten unter **Assets** die Datei `spotifast-v{version}-x86_64-pc-windows-msvc.zip` herunterladen.
-2. Die ZIP-Datei entpacken (Rechtsklick, **Alle extrahieren**) und den Ordner dorthin legen, wo SpotiFast bleiben soll.
-3. Im Ordner `spotifast.exe` starten. Beim ersten Start warnt Windows, weil die Datei nicht signiert ist: **Weitere Informationen**, dann **Trotzdem ausführen**.
-4. Zum Anmelden braucht SpotiFast eine eigene Client-ID von Spotify, die Anmeldung erklärt es. Zum Abspielen braucht es Spotify Premium.
+1. Under **Assets** below, download `spotifast-v{version}-x86_64-pc-windows-msvc.zip`.
+2. Unzip it (right-click, **Extract All**) and put the folder where SpotiFast should stay.
+3. Start `spotifast.exe` in that folder. On the first start, Windows warns that the file isn't signed: click **More info**, then **Run anyway**.
+4. To sign in, SpotiFast needs your own Client ID from Spotify; the sign-in screen explains how. Playing music needs Spotify Premium.
 """
 
 
 def notes(version: str, changes: Path, output: Path) -> None:
     lines = [line for line in changes.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not lines:
-        listed = "- Nichts Neues: eine Neuauflage der letzten Version."
+        listed = "- Nothing new: the last version, built again."
     elif len(lines) > 40:
-        listed = "\n".join(lines[:40] + [f"- und {len(lines) - 40} weitere Änderungen"])
+        listed = "\n".join(lines[:40] + [f"- and {len(lines) - 40} more changes"])
     else:
         listed = "\n".join(lines)
     output.write_text(NOTES.format(version=version, changes=listed), encoding="utf-8")
