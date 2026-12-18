@@ -49,7 +49,8 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
         legacy_bundle_names: &[],
     },
     // Releases publish an Ed25519 signature for checksums.txt. Require it
-    // before downloading an update, using the release workflow's public key.
+    // before downloading an update, using this fork's public key: only a
+    // release packaging/fork-release.py signed is ever announced.
     publisher_key: Some(include_str!("../assets/update-public-key.hex")),
     // Releases build their AppImages before publishing, so the signed
     // checksums.txt lists them (#737): an AppImage replaces itself with the
@@ -461,6 +462,18 @@ mod tests {
             "the same policy must resolve the system proxy again"
         );
         cached_updater(&cache, &proxy, || panic!("replacement was not cached")).unwrap();
+    }
+
+    /// This fork's newest release verifies with the key compiled in and
+    /// lists a download for this computer, so copies of it announce it.
+    /// Reads GitHub, so it runs only when asked for.
+    #[test]
+    #[ignore = "reads the published releases on GitHub"]
+    fn the_newest_release_of_this_fork_verifies() {
+        let updater = updater(&crate::settings::ProxyConfig::Off).unwrap();
+        let releases = updater.releases().unwrap();
+        let newest = releases.first().expect("a published release");
+        updater.verify(newest).unwrap();
     }
 
     #[test]

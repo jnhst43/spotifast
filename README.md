@@ -9,9 +9,9 @@
 > **This fork** adds karaoke lyrics, Spotify Canvas videos, producer
 > credits, play counts and album ratings to Spotifast. Download it for
 > Windows from its [Releases](https://github.com/jnhst43/spotifast/releases)
-> page. It never offers to update to the original, which would drop those
-> features. The links below
-> lead to the original Spotifast.
+> page. It updates itself from this fork's releases only, never to the
+> original, which would drop those features. The links below lead to the
+> original Spotifast.
 
 <p align="center">
   <a href="https://spotifast.rocks/download/"><strong>Download</strong></a> ·
