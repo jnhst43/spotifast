@@ -518,7 +518,8 @@ song, wherever the row sits.
 The player bar floats over the bottom of the window as a rounded card, tinted
 with the colour of the song's cover. Under the song's artists it names who
 produced the song, as Spotify's credits list them; a name opens that
-producer's artist page where Spotify has one. Pages and side panels run on under it,
+producer's artist page, or a search for the name when Spotify has more
+than one artist of that name, to choose from. Pages and side panels run on under it,
 so you can scroll their end clear of it, and the card is frosted glass: the
 colours under it mix in softly, such as the art behind the lyrics panel and
 the lines still to come, while their words stay hidden. On computers whose
@@ -928,9 +929,10 @@ scroll smoothly and highlight the playing line automatically. Scrolling by
 hand pauses following for a few seconds; choose **Follow** to resume at once.
 A wide window shows
 the song's cover large on the left, with how far the song has come (drag it
-to seek), its title and its artists under it, how often it was played and
+to seek), its title and its artists under it (an artist's name opens their
+page), how often it was played and
 who produced it, as Spotify's credits name them (a name opens that
-producer's artist page where Spotify has one), and the lyrics to its right,
+producer's artist page, or a search when several artists share it), and the lyrics to its right,
 the line being sung a little above the middle. A song without words, such
 as an instrumental, shows just its cover in the middle of the screen. In
 this wide layout the player bar stays away: point at the cover, or at the
@@ -945,8 +947,9 @@ same moving art behind them as full screen.
 
 When the song has a Canvas, the short looping video Spotify's app shows
 behind it, full-screen lyrics play it sharp on the left of the window,
-set in a thin band of the cover's moving art with its left corners
-rounded, and fading into that art before the words begin, so they stay
+set into the cover's moving art: its edges fade into that art so
+gradually that the video shows no edge, and it fades out into the art
+before the words begin, so they stay
 easy to read. The song's
 title, artists and progress move to the bottom left. The video keeps to
 the music: it

@@ -778,6 +778,9 @@ pub struct App {
     pub canvases: HashMap<String, Loadable<Option<std::sync::Arc<[u8]>>>>,
     /// Who Spotify's credits say produced each song looked up, by its URI.
     pub producers: HashMap<String, Loadable<Vec<ArtistRef>>>,
+    /// The producer a search runs for, in lower case, whose page opens when
+    /// it finds one artist of that name.
+    pub producer_search: Option<String>,
     /// The Canvas playing behind full screen lyrics.
     pub canvas_player: Option<crate::canvas::Player>,
     pub lyrics_fullscreen_seen: bool,
@@ -1550,6 +1553,7 @@ impl App {
             lyrics_fullscreen: None,
             canvases: HashMap::new(),
             producers: HashMap::new(),
+            producer_search: None,
             canvas_player: None,
             lyrics_fullscreen_seen: false,
             lyrics_fullscreen_restoring: None,
@@ -10354,11 +10358,36 @@ impl App {
                             .collect();
                         self.request_contains(uris);
                         self.remember_search(&query);
+                        // A producer's name opens their page when it is the
+                        // only artist of that name; several stay to choose.
+                        let only = self
+                            .producer_search
+                            .take()
+                            .filter(|name| *name == query.trim().to_lowercase())
+                            .and_then(|name| {
+                                let mut named = results
+                                    .artists
+                                    .iter()
+                                    .flat_map(|page| page.items.iter())
+                                    .filter(|artist| artist.name.trim().to_lowercase() == name);
+                                match (named.next(), named.next()) {
+                                    (Some(artist), None) if !artist.id.is_empty() => {
+                                        Some(artist.id.clone())
+                                    }
+                                    _ => None,
+                                }
+                            });
                         self.search.results = Loadable::Loaded(results);
                         self.search.results_serial = serial;
                         self.show_search_playlists();
+                        if let Some(id) = only {
+                            self.open(Page::Artist(id));
+                        }
                     }
-                    Err(error) => self.search_failed(&gettext(self.locale, "Search"), error),
+                    Err(error) => {
+                        self.producer_search = None;
+                        self.search_failed(&gettext(self.locale, "Search"), error);
+                    }
                 }
             }
             ApiResponse::Artist { id, result } => {
@@ -14308,6 +14337,11 @@ impl App {
                 if let Some(url) = util::open_spotify_url(&uri) {
                     ctx.open_url(egui::OpenUrl::new_tab(url));
                 }
+            }
+            Action::OpenProducer(name) => {
+                self.producer_search = Some(name.trim().to_lowercase());
+                self.search.filter = crate::model::SearchFilter::Artists;
+                self.actions.push(Action::Search(name));
             }
             Action::Search(query) => {
                 // Enter submits what was typed; a recent search or a link
@@ -38808,6 +38842,55 @@ mod tests {
                 ),
                 "{at_click} {at_transfer}: {transfers:?}"
             );
+            app.backend.shutdown();
+        }
+    }
+
+    /// A producer's name opens their page when the search finds one artist
+    /// of that name, in any case; with several, as "OK" and "ok" are, the
+    /// search stays open to choose from.
+    #[test]
+    fn a_producer_opens_the_only_artist_of_that_name() {
+        let ctx = egui::Context::default();
+        for (found, opens) in [
+            (vec![("ok1", "ok"), ("other", "Okay")], Some("ok1")),
+            (vec![("ok1", "ok"), ("ok2", "OK")], None),
+        ] {
+            let mut app = test_app("producer-search");
+            app.actions.push(Action::OpenProducer("OK".into()));
+            app.apply_actions(&ctx);
+            assert!(matches!(app.page(), crate::model::Page::Search));
+            let artists = found
+                .iter()
+                .map(|(id, name)| crate::api::models::Artist {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    ..Default::default()
+                })
+                .collect();
+            app.handle_api(ApiResponse::Search {
+                query: app.search.committed.clone(),
+                serial: app.search.serial,
+                result: Ok(crate::api::models::SearchResults {
+                    artists: Some(crate::api::models::Page {
+                        items: artists,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            });
+            match opens {
+                Some(id) => assert!(
+                    matches!(app.page(), crate::model::Page::Artist(open) if open == id),
+                    "{:?}",
+                    app.page()
+                ),
+                None => assert!(
+                    matches!(app.page(), crate::model::Page::Search),
+                    "{:?}",
+                    app.page()
+                ),
+            }
             app.backend.shutdown();
         }
     }

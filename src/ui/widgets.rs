@@ -5018,15 +5018,17 @@ mod tests {
     }
 }
 
-/// A song's producers as one row of names, in `font` and `color`; a name
-/// whose producer has a Spotify profile is a link to it. Names past the
-/// room left end the row in "…". Gives the artist id of a name clicked.
-pub fn producer_row(
+/// A song's artists or producers as one row of names, in `font` and
+/// `color`; a name with a Spotify profile is a link, and with `every_name`
+/// every name is. Names past the room left end the row in "…". Gives the
+/// index of the name clicked.
+pub fn name_row(
     ui: &mut egui::Ui,
     producers: &[ArtistRef],
     font: egui::FontId,
     color: egui::Color32,
-) -> Option<String> {
+    every_name: bool,
+) -> Option<usize> {
     if producers.is_empty() {
         return None;
     }
@@ -5064,13 +5066,13 @@ pub fn producer_row(
                 if index > 0 {
                     theme::text(row, ", ", font.clone(), color);
                 }
-                let response = if producer.id.is_some() {
+                let response = if every_name || producer.id.is_some() {
                     theme::link(row, &producer.name, font.clone(), color)
                 } else {
                     theme::text(row, &producer.name, font.clone(), color)
                 };
                 if response.clicked() {
-                    clicked = producer.id.clone();
+                    clicked = Some(index);
                 }
             }
             if shown < producers.len() {

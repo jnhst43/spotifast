@@ -1158,6 +1158,15 @@ fn place_skin(source: &std::path::Path, folder: &std::path::Path) -> std::io::Re
 /// Select sample pages and UI states for deterministic, unauthenticated demos.
 /// The By You fixtures cover owned rows and an intentionally unmatched search.
 #[cfg(feature = "demo")]
+/// Plays `video`, an MP4 file's bytes, as the playing song's Canvas, for
+/// `--demo-canvas`.
+pub fn use_canvas(app: &mut App, video: Vec<u8>) {
+    if let Some(now) = app.now_playing() {
+        app.canvases
+            .insert(now.uri, Loadable::Loaded(Some(video.into())));
+    }
+}
+
 pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
     // Default screenshots to the main window regardless of saved settings.
     app.settings.winamp_window = false;
@@ -9139,6 +9148,43 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// `--demo-canvas` plays the file given behind the playing song's
+    /// lyrics, in place of the made-up Canvas.
+    #[test]
+    fn a_canvas_file_plays_behind_the_playing_song() {
+        let root =
+            std::env::temp_dir().join(format!("spotifast-canvas-file-test-{}", std::process::id()));
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let ctx = egui::Context::default();
+        let waker = crate::backend::Waker::default();
+        waker.attach(&ctx);
+        let mut app = App::new(
+            &waker,
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+                autostart: false,
+            },
+        );
+        app.attach(&ctx);
+        populate(&mut app);
+        apply_flags(&mut app, None, Some("lyrics-canvas-view"));
+        use_canvas(&mut app, vec![1, 2, 3]);
+        let uri = app.now_playing().expect("a song plays").uri;
+        assert!(matches!(
+            app.canvases.get(&uri),
+            Some(Loadable::Loaded(Some(video))) if video[..] == [1, 2, 3]
+        ));
+        app.backend.shutdown();
+    }
+
     /// The shortcuts are longer than a small window is tall, so the
     /// dialog scrolls them rather than running off the bottom with the
     /// Done button somewhere past the edge of the screen.
@@ -9958,38 +10004,65 @@ mod tests {
 
         // The producer with a profile opens it, out of full screen: the
         // pointer comes over it, which shows the controls, then clicks.
-        app.actions.clear();
-        let click = first.center();
-        let press = |pressed| egui::Event::PointerButton {
-            pos: click,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        for frame in 0..12 {
-            let events = match frame {
-                0 => vec![egui::Event::PointerMoved(click)],
-                11 => vec![press(true), press(false)],
-                _ => Vec::new(),
+        // The frame carries the click out, so its page is open after it.
+        fn click_in_full_screen(
+            ctx: &egui::Context,
+            app: &mut App,
+            click: egui::Pos2,
+            start: f64,
+        ) -> Vec<egui::epaint::ClippedShape> {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: click,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
             };
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    time: Some(2.0 + f64::from(frame) / 30.0),
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1600.0, 900.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ui| app.frame_ui(ui),
-            );
-            output.textures_delta.clear();
+            let mut shapes = Vec::new();
+            for frame in 0..42 {
+                let events = match frame {
+                    30 => vec![egui::Event::PointerMoved(click)],
+                    41 => vec![press(true), press(false)],
+                    _ => Vec::new(),
+                };
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(start + f64::from(frame) / 30.0),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1600.0, 900.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.frame_ui(ui),
+                );
+                output.textures_delta.clear();
+                if frame == 29 {
+                    shapes = output.shapes;
+                }
+            }
+            shapes
         }
-        // The frame carried the click out: full screen is left, and the
-        // producer's page is open.
+        click_in_full_screen(&ctx, &mut app, first.center(), 10.0);
         assert!(
-            matches!(app.page(), crate::model::Page::Artist(id) if id == "producer1"),
+            matches!(app.page(), crate::model::Page::Search),
+            "{:?}",
+            app.page()
+        );
+        assert_eq!(app.search.query, names[0]);
+        assert_eq!(app.producer_search.as_deref(), Some("first producer"));
+        assert!(app.lyrics_fullscreen.is_none(), "full screen is left");
+
+        // An artist under the title opens their page the same way.
+        apply_flags(&mut app, None, Some(surface));
+        let artist = now.artists[0].clone();
+        let id = artist.id.clone().expect("the demo artist has a page");
+        let settled = click_in_full_screen(&ctx, &mut app, egui::Pos2::new(-10.0, -10.0), 20.0);
+        let name = find(&settled, &artist.name).expect("the artist shows in full screen");
+        assert!(name.top() > title.bottom(), "{name:?} under {title:?}");
+        click_in_full_screen(&ctx, &mut app, name.center(), 30.0);
+        assert!(
+            matches!(app.page(), crate::model::Page::Artist(open) if *open == id),
             "{:?}",
             app.page()
         );

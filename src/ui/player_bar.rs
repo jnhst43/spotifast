@@ -700,14 +700,16 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             }
         }
     });
-    // A producer with a Spotify profile opens it.
-    if let Some(id) = super::widgets::producer_row(
+    // A producer's name finds their artist page.
+    if let Some(index) = super::widgets::name_row(
         &mut text_ui,
         &producers,
         theme::regular(11.0),
         producers_color,
+        true,
     ) {
-        app.actions.push(Action::Open(Page::Artist(id)));
+        app.actions
+            .push(Action::OpenProducer(producers[index].name.clone()));
     }
     if responses
         .iter()

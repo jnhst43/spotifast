@@ -1354,6 +1354,10 @@ pub enum Action {
     },
     OpenInSpotify(String),
     Search(String),
+    /// Find the producer of this name: their artist page when Spotify has
+    /// one artist of that name, otherwise the search for it, to choose from.
+    /// Spotify's credits link same-named artists, so their link is no guide.
+    OpenProducer(String),
     /// The search field was emptied or its selection typed over, so the
     /// next query starts a new run of typing.
     EndSearchRun,

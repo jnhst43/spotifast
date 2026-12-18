@@ -64,6 +64,12 @@ struct Cli {
     #[arg(long)]
     demo_show: Option<String>,
 
+    /// A Canvas video, an MP4 file, to play behind the playing song's
+    /// lyrics in place of the made-up one. Requires demo mode.
+    #[cfg(feature = "demo")]
+    #[arg(long)]
+    demo_canvas: Option<std::path::PathBuf>,
+
     /// Interface language, in place of the saved setting and the system's.
     /// Requires demo mode.
     #[cfg(feature = "demo")]
@@ -579,6 +585,15 @@ pub(crate) fn run() -> eframe::Result<()> {
     if demo {
         spotifast::demo::populate(&mut app);
         spotifast::demo::apply_flags(&mut app, cli.demo_page.as_deref(), cli.demo_show.as_deref());
+        if let Some(path) = &cli.demo_canvas {
+            match std::fs::read(path) {
+                Ok(video) => spotifast::demo::use_canvas(&mut app, video),
+                Err(error) => {
+                    eprintln!("{}: {error}", path.display());
+                    std::process::exit(2);
+                }
+            }
+        }
         if let Some(feed) = &cli.demo_update_feed {
             match fastframe_update::Source::local(feed) {
                 Ok(source) => app.update_source = source,
