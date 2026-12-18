@@ -12,6 +12,10 @@
 > page. It updates itself from this fork's releases only, never to the
 > original, which would drop those features. The links below lead to the
 > original Spotifast.
+>
+> Every week, a GitHub workflow (`follow-the-original.yml`) merges what
+> changed in the original, keeps the fork's version wherever both changed
+> the same lines, and publishes a release once every test passes.
 
 <p align="center">
   <a href="https://spotifast.rocks/download/"><strong>Download</strong></a> ·

@@ -24,12 +24,15 @@ Publish them on a tag named vVERSION, marked latest, for example:
     gh release create vVERSION dist/* --title "SpotiFast Karaoke VERSION" \\
         --notes-file NOTES --latest
 
-The private key never goes into the repository. Without it, no later
+.github/workflows/follow-the-original.yml runs it every week, with the
+key from the SPOTIFAST_FORK_SIGNING_KEY secret. The private key never goes
+into the repository. Without it, no later
 release can announce itself to copies already given out.
 """
 
 import argparse
 import hashlib
+import os
 import subprocess
 import tempfile
 import zipfile
@@ -37,12 +40,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = "x86_64-pc-windows-msvc"
+# OpenSSL 3 or later, which signs Ed25519 with -rawin: the one on PATH,
+# or the one OPENSSL names.
+OPENSSL = os.environ.get("OPENSSL", "openssl")
 
 
 def public_key_hex(key: Path) -> str:
     """The Ed25519 public key of the private key at `key`, in hex."""
     der = subprocess.run(
-        ["openssl", "pkey", "-in", str(key), "-pubout", "-outform", "DER"],
+        [OPENSSL, "pkey", "-in", str(key), "-pubout", "-outform", "DER"],
         check=True,
         capture_output=True,
     ).stdout
@@ -76,7 +82,7 @@ def main() -> None:
 
     signature = args.output / "checksums.txt.sig"
     subprocess.run(
-        ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(args.key),
+        [OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey", str(args.key),
          "-in", str(checksums), "-out", str(signature)],
         check=True,
     )
@@ -87,11 +93,11 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as folder:
         public = Path(folder) / "public.pem"
         subprocess.run(
-            ["openssl", "pkey", "-in", str(args.key), "-pubout", "-out", str(public)],
+            [OPENSSL, "pkey", "-in", str(args.key), "-pubout", "-out", str(public)],
             check=True,
         )
         subprocess.run(
-            ["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(public),
+            [OPENSSL, "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(public),
              "-in", str(checksums), "-sigfile", str(signature)],
             check=True,
             capture_output=True,

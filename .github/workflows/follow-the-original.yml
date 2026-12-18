@@ -1,0 +1,128 @@
+name: Follow the original
+
+# Every Monday, merges what changed in the original Spotifast
+# (crmne/spotifast) into this fork. Where both changed the same lines, the
+# fork's side stays (`-X ours`), so its karaoke lyrics, Canvas, producers,
+# play counts and ratings survive. Then it tests, builds, signs and
+# publishes a release that copies of the fork install as an update.
+#
+# A merge Git can't finish, or a failing test, stops the run before
+# anything is pushed or published, and GitHub emails the failed run.
+#
+# Only this fork runs it, with the fork's signing key in the
+# SPOTIFAST_FORK_SIGNING_KEY secret (packaging/fork-release.py).
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      release_anyway:
+        description: Release even when the original has nothing new
+        type: boolean
+        default: false
+      dry_run:
+        description: Merge, test, build and sign, but push and publish nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: follow-the-original
+  cancel-in-progress: false
+
+jobs:
+  follow:
+    if: github.repository == 'jnhst43/spotifast'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: feature/karaoke-lyrics
+          fetch-depth: 0
+
+      - name: Merge the original
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/crmne/spotifast.git
+          git fetch --no-tags upstream main
+          git show upstream/main:Cargo.toml > "$RUNNER_TEMP/upstream-Cargo.toml"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "The original has nothing new."
+            : > "$RUNNER_TEMP/changes.md"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            git log --no-merges --format='- %s' HEAD..upstream/main > "$RUNNER_TEMP/changes.md"
+            git merge --no-edit -X ours upstream/main \
+              -m "Merge the original Spotifast ($(git rev-parse --short upstream/main))"
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decide
+        id: go
+        run: echo "release=${{ steps.merge.outputs.new == 'true' || inputs.release_anyway == true }}" >> "$GITHUB_OUTPUT"
+
+      - name: Version
+        id: version
+        if: steps.go.outputs.release == 'true'
+        run: |
+          python -m doctest packaging/fork-sync.py
+          echo "version=$(python packaging/fork-sync.py bump "$RUNNER_TEMP/upstream-Cargo.toml")" >> "$GITHUB_OUTPUT"
+
+      - name: Rust
+        if: steps.go.outputs.release == 'true'
+        run: rustup toolchain install 1.98.0 --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.go.outputs.release == 'true'
+
+      # The merge and the new version can each change Cargo.lock: resolve
+      # it once, keeping every version it already pins, then build locked.
+      - name: Lock file
+        if: steps.go.outputs.release == 'true'
+        run: cargo metadata --format-version 1 > /dev/null
+
+      - name: Tests
+        if: steps.go.outputs.release == 'true'
+        run: cargo test --locked --no-default-features --features "soloist-native-audio demo"
+
+      - name: Release build
+        if: steps.go.outputs.release == 'true'
+        run: cargo build --release --locked --no-default-features --features soloist-native-audio
+
+      - name: Package and sign
+        if: steps.go.outputs.release == 'true'
+        env:
+          SIGNING_KEY: ${{ secrets.SPOTIFAST_FORK_SIGNING_KEY }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Git's OpenSSL 3, not an older one elsewhere on the runner.
+          export OPENSSL="$(cygpath -w "$(command -v openssl)")"
+          "$OPENSSL" version
+          key="$RUNNER_TEMP/signing-key.pem"
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          python packaging/fork-release.py "$VERSION" target/release/spotifast.exe "$key" dist
+          rm -f "$key"
+          python packaging/fork-sync.py notes "$VERSION" "$RUNNER_TEMP/changes.md" "$RUNNER_TEMP/notes.md"
+
+      - name: Publish
+        if: steps.go.outputs.release == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git add Cargo.toml Cargo.lock
+          git commit -m "Release $VERSION"
+          git push origin HEAD:feature/karaoke-lyrics
+          gh release create "v$VERSION" dist/* \
+            --target "$(git rev-parse HEAD)" \
+            --title "SpotiFast Karaoke $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --latest
