@@ -13,7 +13,7 @@
 > original, which would drop those features. The links below lead to the
 > original Spotifast.
 >
-> Every week, a GitHub workflow (`follow-the-original.yml`) merges what
+> Every week, a GitHub workflow (`follow-the-original.yml`) takes in what
 > changed in the original, keeps the fork's version wherever both changed
 > the same lines, and publishes a release once every test passes.
 

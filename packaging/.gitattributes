@@ -1,0 +1,2 @@
+# Bash can't read it with Windows line endings.
+fork-merge.sh text eol=lf
