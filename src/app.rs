@@ -409,14 +409,24 @@ const PLAY_COUNT_RETRY: Duration = Duration::from_secs(60);
 /// Where the ratings of one album stand.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RatingsRead {
-    Asked,
+    /// Being looked up; the scores that are in already.
+    Asked(std::sync::Arc<crate::ratings::AlbumRatings>),
     Answered(std::sync::Arc<crate::ratings::AlbumRatings>),
-    /// The look failed then; a visit asks again after `RATINGS_RETRY`.
-    Failed(Instant),
+    /// The look failed then, with only this found; the page asks again after
+    /// `RATINGS_RETRY`.
+    Failed(Instant, std::sync::Arc<crate::ratings::AlbumRatings>),
 }
 
-/// How long a failed ratings look waits before a visit asks again.
-const RATINGS_RETRY: Duration = Duration::from_secs(60);
+impl RatingsRead {
+    fn found(&self) -> &std::sync::Arc<crate::ratings::AlbumRatings> {
+        match self {
+            Self::Asked(found) | Self::Answered(found) | Self::Failed(_, found) => found,
+        }
+    }
+}
+
+/// How long a failed ratings look waits before the page asks again.
+const RATINGS_RETRY: Duration = Duration::from_secs(30);
 
 /// How long a user name lookup that failed waits before it is asked again,
 /// as for a rate limit; each further wait doubles.
@@ -3330,16 +3340,19 @@ impl App {
                 },
                 Event::Lyrics { uri, result } => {
                     if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
-                        self.lyrics =
-                            match result {
-                                // Lines timed only as a whole fill word by word
-                                // too, from timing estimated here, and ad-libs
-                                // in parentheses go under their line.
-                                Ok(found) => Loadable::Loaded(found.map(|lyrics| {
-                                    lyrics.with_estimated_words().with_ad_libs_apart()
-                                })),
-                                Err(error) => self.lyrics_failed(error, Instant::now()),
-                            };
+                        self.lyrics = match result {
+                            // Lines timed only as a whole fill word by word
+                            // too, from timing estimated here, words timed
+                            // too short last as long as said, and ad-libs
+                            // in parentheses go under their line.
+                            Ok(found) => Loadable::Loaded(found.map(|lyrics| {
+                                lyrics
+                                    .with_estimated_words()
+                                    .with_short_words_held()
+                                    .with_ad_libs_apart()
+                            })),
+                            Err(error) => self.lyrics_failed(error, Instant::now()),
+                        };
                     }
                 }
                 Event::PlaylistCache {
@@ -3418,10 +3431,19 @@ impl App {
                         self.producers.insert(uri, read);
                     }
                 }
-                Event::AlbumRatings { uri, result } => {
-                    let read = match result {
-                        Ok(ratings) => RatingsRead::Answered(std::sync::Arc::new(ratings)),
-                        Err(_) => RatingsRead::Failed(Instant::now()),
+                Event::AlbumRatings { uri, ratings, look } => {
+                    use crate::backend::RatingsLook;
+                    // A look that is not through, or failed, takes away no
+                    // score that is already on screen.
+                    let ratings = match self.album_ratings.get(&uri) {
+                        Some(read) if look != RatingsLook::Done => ratings.or(read.found()),
+                        _ => ratings,
+                    };
+                    let ratings = std::sync::Arc::new(ratings);
+                    let read = match look {
+                        RatingsLook::Going => RatingsRead::Asked(ratings),
+                        RatingsLook::Done => RatingsRead::Answered(ratings),
+                        RatingsLook::Failed => RatingsRead::Failed(Instant::now(), ratings),
                     };
                     self.album_ratings.insert(uri, read);
                 }
@@ -8563,27 +8585,39 @@ impl App {
         }
     }
 
-    /// Looks up the ratings of the album `uri` once, and again on a visit a
-    /// minute after a look that failed. Nothing is asked while offline.
-    pub fn request_album_ratings(&mut self, uri: &str) {
-        let due = match self.album_ratings.get(uri) {
-            None => true,
-            Some(RatingsRead::Failed(at)) => at.elapsed() >= RATINGS_RETRY,
-            Some(_) => false,
-        };
-        if due && self.network_reachable && uri.starts_with("spotify:album:") {
+    /// Looks up the ratings of `album` once, and again half a minute after a
+    /// look that failed. Nothing is asked while offline.
+    pub fn request_album_ratings(&mut self, album: crate::ratings::Wanted) {
+        if self.album_ratings_due(&album.uri) {
+            let found = self
+                .album_ratings
+                .get(&album.uri)
+                .map(|read| read.found().clone())
+                .unwrap_or_default();
             self.album_ratings
-                .insert(uri.to_string(), RatingsRead::Asked);
-            self.backend.send(Command::AlbumRatings(uri.to_string()));
+                .insert(album.uri.clone(), RatingsRead::Asked(found));
+            self.backend.send(Command::AlbumRatings(Box::new(album)));
         }
     }
 
-    /// The ratings found for the album `uri`, once they are in.
+    /// Whether [`App::request_album_ratings`] would ask now.
+    pub fn album_ratings_due(&self, uri: &str) -> bool {
+        let due = match self.album_ratings.get(uri) {
+            None => true,
+            Some(RatingsRead::Failed(at, _)) => at.elapsed() >= RATINGS_RETRY,
+            Some(_) => false,
+        };
+        due && self.network_reachable && uri.starts_with("spotify:album:")
+    }
+
+    /// The ratings found so far for the album `uri`.
     pub fn album_ratings(&self, uri: &str) -> Option<&crate::ratings::AlbumRatings> {
-        match self.album_ratings.get(uri)? {
-            RatingsRead::Answered(ratings) => Some(ratings),
-            _ => None,
-        }
+        Some(self.album_ratings.get(uri)?.found())
+    }
+
+    /// Whether the ratings of the album `uri` are still being looked up.
+    pub fn album_ratings_coming(&self, uri: &str) -> bool {
+        matches!(self.album_ratings.get(uri), Some(RatingsRead::Asked(_)))
     }
 
     /// Asks for the play counts of the album or artist `uri`, while
@@ -9095,8 +9129,8 @@ impl App {
                             .as_ref()
                             .map(|remote| remote.state.shuffle_state);
                         self.remote = state.map(|state| RemoteSnapshot {
+                            received_at: state.taken_at.unwrap_or_else(Instant::now),
                             state,
-                            received_at: Instant::now(),
                         });
                         if let (Some(previous), Some(current)) = (
                             previous_shuffle,
@@ -14864,7 +14898,7 @@ impl App {
                 }
             }
             Action::RequestPlayCounts(uri) => self.request_play_counts(&uri),
-            Action::RequestAlbumRatings(uri) => self.request_album_ratings(&uri),
+            Action::RequestAlbumRatings(album) => self.request_album_ratings(*album),
             Action::SetPrereleaseSaved { uri, saved } => {
                 if self.local_ready {
                     for page in self.album_pages.values_mut() {
@@ -16153,11 +16187,13 @@ impl App {
 
     /// The regular gap between playback polls: never shorter than
     /// `REMOTE_POLL_MIN`, except within `REMOTE_COMMAND_WINDOW` of a command
-    /// or a switch to another device.
+    /// or a switch to another device, and for our own Soloist, which answers
+    /// on this computer and costs no quota.
     fn regular_poll_interval(&self) -> Duration {
-        let floor = if self
-            .remote_command_at
-            .is_some_and(|at| at.elapsed() < REMOTE_COMMAND_WINDOW)
+        let floor = if self.targets_own_soloist()
+            || self
+                .remote_command_at
+                .is_some_and(|at| at.elapsed() < REMOTE_COMMAND_WINDOW)
         {
             Duration::ZERO
         } else {

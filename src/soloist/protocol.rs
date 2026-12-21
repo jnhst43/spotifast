@@ -83,6 +83,8 @@ pub struct Client {
     serial: Arc<tokio::sync::Mutex<()>>,
     /// How far behind Soloist's position the sound is, in our audio route.
     audio_delay_ms: Arc<AtomicU32>,
+    /// How far ahead of the sound Soloist reports its position.
+    clock: Arc<std::sync::Mutex<super::clock::Clock>>,
     /// The Autoplay setting turned off; on by default, as the setting is.
     no_autoplay: Arc<AtomicBool>,
 }
@@ -107,6 +109,24 @@ impl Client {
     /// Lyrics and the clock follow what is heard, not what Soloist has sent.
     pub fn audio_delay(&self, ms: u32) {
         self.audio_delay_ms.store(ms, Ordering::Relaxed);
+    }
+    /// How many milliseconds the position in `state` is ahead of the sound.
+    pub fn ahead(&self, state: &Value) -> u32 {
+        self.clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(state)
+    }
+    /// Takes in a line of Soloist's output, just written. Returns whether it
+    /// changed what [`Client::ahead`] says of the song playing.
+    pub fn heard(&self, line: &str) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| now.as_millis() as i64);
+        self.clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .line(line, now)
     }
     /// Follows the Autoplay setting: see `single_song`.
     pub fn set_autoplay(&self, on: bool) {
@@ -138,7 +158,8 @@ impl Client {
                 }
                 let result = state
                     .and_then(|state| {
-                        playback(&state, device, self.audio_delay_ms.load(Ordering::Relaxed))
+                        let delay = self.audio_delay_ms.load(Ordering::Relaxed);
+                        playback(&state, device, delay.saturating_add(self.ahead(&state)))
                     })
                     .map(Some)
                     .map_err(failure);
@@ -430,14 +451,9 @@ fn item(entity: &Value) -> Option<PlayableItem> {
         _ => None,
     }
 }
-fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<PlaybackState> {
-    let active = state["is_active"]
-        .as_bool()
-        .context("Missing Soloist activity state")?;
-    device.is_active = active;
-    device.volume_percent = state["volume"].as_u64().map(|v| v.min(100) as u8);
-    let context = &state["context"];
-    let position = &state["position"];
+/// Where Soloist's clock is now: the reported place, moved on by the time
+/// since it was taken at the speed it was playing.
+pub(super) fn position_now(position: &Value) -> u64 {
     let position_ms = position["position_ms"].as_u64().unwrap_or(0);
     let at = position["timestamp_ms"].as_u64().unwrap_or(0);
     let speed = position["speed"].as_f64().unwrap_or(0.0).clamp(0.0, 4.0);
@@ -451,17 +467,32 @@ fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<Playback
     } else {
         now_ms.saturating_sub(at)
     };
-    let advanced = position_ms.saturating_add((elapsed as f64 * speed) as u64);
-    let heard = if speed > 0.0 {
-        advanced.saturating_sub(u64::from(delay_ms))
-    } else {
-        advanced
-    };
+    position_ms.saturating_add((elapsed as f64 * speed) as u64)
+}
+
+fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<PlaybackState> {
+    let active = state["is_active"]
+        .as_bool()
+        .context("Missing Soloist activity state")?;
+    device.is_active = active;
+    device.volume_percent = state["volume"].as_u64().map(|v| v.min(100) as u8);
+    let context = &state["context"];
+    let speed = state["position"]["speed"]
+        .as_f64()
+        .unwrap_or(0.0)
+        .clamp(0.0, 4.0);
+    let advanced = position_now(&state["position"]);
+    let delay = if speed > 0.0 { u64::from(delay_ms) } else { 0 };
+    let heard = advanced.saturating_sub(delay);
+    // A song whose first moment is still in the buffer starts then, not now.
+    let taken_at =
+        std::time::Instant::now() + Duration::from_millis(delay.saturating_sub(advanced));
     Ok(PlaybackState {
         device: Some(device),
         item: item(&state["item"]),
         is_playing: active && state["status"] == "playing",
         progress_ms: Some(heard.min(u32::MAX as u64) as u32),
+        taken_at: Some(taken_at),
         context: context["uri"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -491,6 +522,19 @@ mod tests {
         assert_eq!(position(0), Some(2300));
         assert_eq!(position(70), Some(2230));
         assert_eq!(position(9000), Some(0));
+    }
+
+    /// Asked in the second before a song is heard, the answer holds its
+    /// start until then, so the song does not run ahead of the sound.
+    #[test]
+    fn a_song_not_heard_yet_starts_when_it_is() {
+        let state =
+            json!({"is_active":true,"status":"playing","position":{"position_ms":200,"speed":1}});
+        let now = std::time::Instant::now();
+        let got = playback(&state, Device::default(), 1000).unwrap();
+        assert_eq!(got.progress_ms, Some(0));
+        let wait = got.taken_at.unwrap() - now;
+        assert!((800..900).contains(&wait.as_millis()), "{wait:?}");
     }
 
     #[test]

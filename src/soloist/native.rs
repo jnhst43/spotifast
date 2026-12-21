@@ -118,6 +118,80 @@ mod adapter {
             event: extern "C" fn(*mut c_void, u32),
         ) -> i32;
     }
+    #[cfg(target_os = "windows")]
+    unsafe extern "C" {
+        fn spotifast_soloist_output_peak(pid: u32) -> f32;
+    }
+    /// Reads the system's peak meter of Soloist's sessions on the default
+    /// output twice a second while it plays, for the stall watch in
+    /// `stall.rs`. Reading a meter is no capture: Windows asks nothing.
+    #[cfg(target_os = "windows")]
+    fn meter(state: &State) {
+        use crate::soloist::stall;
+        let mut meter = stall::Meter::default();
+        let mut last = std::time::Instant::now();
+        while !state.stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(500));
+            let now = std::time::Instant::now();
+            let step = now - std::mem::replace(&mut last, now);
+            let pid = state.child.load(Ordering::Acquire);
+            let playing = pid != 0
+                && state.sounding.load(Ordering::Acquire)
+                && state.volume.load(Ordering::Relaxed) >= stall::LOWEST_VOLUME;
+            // -1: no session of Soloist's on the default output, which plays
+            // nothing there; -2: the meter could not be read.
+            let peak = if playing {
+                // SAFETY: a plain call that borrows nothing.
+                unsafe { spotifast_soloist_output_peak(pid) }
+            } else {
+                0.0
+            };
+            let reading = if peak <= -2.0 {
+                stall::Reading::Unknown
+            } else if peak < 0.0 {
+                stall::Reading::Elsewhere
+            } else {
+                stall::Reading::Peak(peak)
+            };
+            let silence = meter.read(playing, reading, step);
+            state.elsewhere.store(
+                silence.is_some_and(|silence| silence.elsewhere),
+                Ordering::Relaxed,
+            );
+            let quiet = silence.map_or(u32::MAX, |silence| {
+                silence.lasted.as_millis().min(u128::from(u32::MAX - 1)) as u32
+            });
+            state.quiet_ms.store(quiet, Ordering::Release);
+        }
+    }
+    /// The meter reads without failing, whether or not the process plays.
+    #[cfg(all(test, target_os = "windows"))]
+    #[test]
+    fn the_output_meter_reads_any_process_without_failing() {
+        // SAFETY: a plain call that borrows nothing.
+        let peak = unsafe { spotifast_soloist_output_peak(std::process::id()) };
+        assert!((-1.0..=1.5).contains(&peak), "{peak}");
+    }
+    /// Reads a running Soloist's meter: set SOLOIST_PID while it plays.
+    #[cfg(all(test, target_os = "windows"))]
+    #[test]
+    #[ignore = "needs a playing Soloist's process id in SOLOIST_PID"]
+    fn a_playing_soloist_shows_on_the_output_meter() {
+        let pid: u32 = std::env::var("SOLOIST_PID").unwrap().parse().unwrap();
+        let peaks: Vec<f32> = (0..6)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(250));
+                // SAFETY: a plain call that borrows nothing.
+                unsafe { spotifast_soloist_output_peak(pid) }
+            })
+            .collect();
+        println!("peaks {peaks:?}");
+        assert!(
+            peaks
+                .iter()
+                .any(|peak| *peak >= crate::soloist::stall::SOUND_PEAK)
+        );
+    }
     #[cfg(all(test, target_os = "windows"))]
     mod windows_test {
         include!("native/windows_test.rs");
@@ -177,6 +251,16 @@ mod adapter {
         #[cfg(not(target_os = "macos"))]
         let _ = output_volume;
         let state = Arc::new(state);
+        #[cfg(target_os = "windows")]
+        {
+            let state = state.clone();
+            let metering = std::thread::Builder::new()
+                .name("soloist-output-meter".into())
+                .spawn(move || meter(&state));
+            if let Err(error) = metering {
+                log::debug!("could not start the thread that meters Soloist's output: {error}");
+            }
+        }
         let worker = state.clone();
         let tap = config.tap.clone();
         std::thread::Builder::new().name("soloist-native-audio".into()).spawn(move || {

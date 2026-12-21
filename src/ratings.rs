@@ -9,12 +9,18 @@
 //! pages only open in the browser when asked.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
 
-const WIKIDATA: &str = "https://query.wikidata.org/sparql";
+/// Wikidata's own site, whose search answers in half a second.
+const WIKIDATA: &str = "https://www.wikidata.org/w/api.php";
+/// Its query service, which takes longer and is sometimes overloaded, for
+/// when the search is.
+const WIKIDATA_QUERY: &str = "https://query.wikidata.org/sparql";
 const WIKIPEDIA: &str = "https://en.wikipedia.org/w/api.php";
 const MUSICBRAINZ: &str = "https://musicbrainz.org/ws/2";
 
@@ -26,17 +32,27 @@ const USER_AGENT: &str = concat!(
     " (https://spotifast.rocks)"
 );
 
-/// How long one answer may take.
-const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one answer may take. All of these answer within a second or two
+/// or, now and then, not at all.
+const TIMEOUT: Duration = Duration::from_secs(6);
+/// How long Wikidata's query service may take, asked when nothing else could
+/// answer.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// MusicBrainz answers an app once a second.
 const MUSICBRAINZ_PACE: Duration = Duration::from_millis(1100);
-/// How often a busy MusicBrainz is asked, waiting longer each time.
+/// How often a MusicBrainz that is busy or gives no answer is asked, waiting
+/// longer each time.
 const MUSICBRAINZ_TRIES: u32 = 3;
-const MUSICBRAINZ_BUSY_WAIT: Duration = Duration::from_secs(2);
+const MUSICBRAINZ_BUSY_WAIT: Duration = Duration::from_secs(1);
 
-/// The single reviews kept, so a long table stays a short line.
-const MOST_REVIEWS: usize = 12;
+/// How long an album's ratings are kept on disk. They change little, but an
+/// album nobody had rated yet is looked up again the next day.
+const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const KEPT_UNRATED: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The single reviews kept of a long table.
+const MOST_REVIEWS: usize = 20;
 
 /// Wikidata's properties for the Spotify album and the MusicBrainz
 /// release group an item is.
@@ -46,8 +62,19 @@ const MUSICBRAINZ_GROUP: &str = "P436";
 /// When the last MusicBrainz request left, so the next one waits its turn.
 static MUSICBRAINZ_TURN: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
 
+/// The album whose ratings are looked up.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wanted {
+    pub uri: String,
+    pub title: String,
+    pub artist: String,
+    /// Whether Spotify calls it a single, as it does EPs.
+    pub single: bool,
+}
+
 /// What is known of how an album was received.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AlbumRatings {
     /// Metacritic's weighted average of critics' reviews, out of 100.
     pub metacritic: Option<u8>,
@@ -66,24 +93,58 @@ pub struct AlbumRatings {
 }
 
 impl AlbumRatings {
-    /// Whether no score at all was found.
+    /// Whether any score was found.
     pub fn has_scores(&self) -> bool {
         self.metacritic.is_some()
             || !self.aggregates.is_empty()
             || !self.reviews.is_empty()
             || self.listeners.is_some()
     }
+
+    /// These ratings, with what they lack taken from `known`, which an
+    /// earlier look found.
+    pub fn or(self, known: &Self) -> Self {
+        // The critics' scores all come from one article, so they are taken
+        // from one look.
+        let critics = if self.article.is_some() { &self } else { known };
+        Self {
+            metacritic: critics.metacritic,
+            aggregates: critics.aggregates.clone(),
+            reviews: critics.reviews.clone(),
+            article: critics.article.clone(),
+            listeners: self.listeners.or(known.listeners),
+            aoty: self.aoty.or_else(|| known.aoty.clone()),
+            rym: self.rym.or_else(|| known.rym.clone()),
+        }
+    }
+
+    /// Pitchfork's review, which many go by more than by any average, and
+    /// the other critics' reviews.
+    pub fn pitchfork_and_others(&self) -> (Option<&Review>, Vec<&Review>) {
+        let at = self
+            .reviews
+            .iter()
+            .position(|review| review.source.starts_with("Pitchfork"));
+        let others = self.reviews.iter().enumerate();
+        (
+            at.map(|at| &self.reviews[at]),
+            others
+                .filter(|(nth, _)| Some(*nth) != at)
+                .map(|(_, review)| review)
+                .collect(),
+        )
+    }
 }
 
 /// One critic's or one average's score, as written.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Review {
     pub source: String,
     pub score: String,
 }
 
 /// How MusicBrainz listeners rate an album.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Listeners {
     /// Out of 5.
     pub average: f32,
@@ -114,71 +175,146 @@ pub fn rym_link(ratings: Option<&AlbumRatings>, artist: &str, title: &str) -> St
         })
 }
 
-/// Everything found for the Spotify album `spotify_id`. Fails only when a
-/// source could not be asked and nothing was found, so a later visit asks
-/// again.
-pub async fn fetch(http: &reqwest::Client, spotify_id: &str) -> Result<AlbumRatings> {
-    ensure!(
-        is_spotify_id(spotify_id),
-        "not a Spotify album: {spotify_id}"
-    );
-    let mut failures = Vec::new();
-    let mut ratings = AlbumRatings::default();
-    let by_spotify = wikidata(http, SPOTIFY_ALBUM, spotify_id)
+/// The ratings kept on disk for the Spotify album `id`, and whether they are
+/// recent enough not to ask again.
+pub fn kept(dir: &Path, id: &str) -> Option<(AlbumRatings, bool)> {
+    let path = kept_at(dir, id)?;
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let ratings: AlbumRatings = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let lifetime = if ratings.has_scores() {
+        KEPT
+    } else {
+        KEPT_UNRATED
+    };
+    let recent = modified.elapsed().is_ok_and(|age| age < lifetime);
+    Some((ratings, recent))
+}
+
+/// Keeps the ratings of the Spotify album `id` on disk.
+pub fn keep(dir: &Path, id: &str, ratings: &AlbumRatings) {
+    let Some(path) = kept_at(dir, id) else { return };
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(text) = serde_json::to_string(ratings) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn kept_at(dir: &Path, id: &str) -> Option<PathBuf> {
+    is_spotify_id(id).then(|| dir.join(format!("{id}.json")))
+}
+
+/// What a look has found so far, told on as it grows.
+struct Found<F> {
+    ratings: AlbumRatings,
+    /// The first source that could not be asked.
+    failure: Option<anyhow::Error>,
+    tell: F,
+}
+
+/// Looks up `album` everywhere. The sources are asked at the same time where
+/// they can be, and `tell` sees what is known after each answer. Returns
+/// everything found, with the error of the first source that could not be
+/// asked, if one could not.
+pub async fn fetch(
+    http: &reqwest::Client,
+    album: &Wanted,
+    tell: impl FnMut(&AlbumRatings) + Send,
+) -> (AlbumRatings, Option<anyhow::Error>) {
+    let found = Mutex::new(Found {
+        ratings: AlbumRatings::default(),
+        failure: None,
+        tell,
+    });
+    if let Err(error) = look(http, album, &found).await {
+        fail(&found, error);
+    }
+    let found = found.into_inner().unwrap_or_else(|e| e.into_inner());
+    (found.ratings, found.failure)
+}
+
+fn add<F: FnMut(&AlbumRatings)>(found: &Mutex<Found<F>>, change: impl FnOnce(&mut AlbumRatings)) {
+    let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
+    let Found { ratings, tell, .. } = &mut *found;
+    change(ratings);
+    tell(ratings);
+}
+
+fn fail<F>(found: &Mutex<Found<F>>, error: anyhow::Error) {
+    let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
+    found.failure.get_or_insert(error);
+}
+
+async fn look<F: FnMut(&AlbumRatings) + Send>(
+    http: &reqwest::Client,
+    album: &Wanted,
+    found: &Mutex<Found<F>>,
+) -> Result<()> {
+    let id = album
+        .uri
+        .strip_prefix("spotify:album:")
+        .filter(|id| is_spotify_id(id))
+        .with_context(|| format!("not a Spotify album: {}", album.uri))?;
+    let entry = wikidata(http, SPOTIFY_ALBUM, id)
         .await
-        .map_err(|error| failures.push(error))
-        .ok()
-        .flatten();
-    let known_group = by_spotify
-        .as_ref()
-        .and_then(|entry| entry.release_group.clone());
-    let group = match musicbrainz_listeners(http, spotify_id, known_group.as_deref()).await {
-        Ok(heard) => {
-            ratings.listeners = heard.listeners;
-            heard.group
-        }
-        Err(error) => {
-            failures.push(error);
+        .unwrap_or_else(|error| {
+            fail(found, error);
             None
-        }
-    };
-    // An album Wikidata knows only by its MusicBrainz release group.
-    let entry = match (by_spotify, group) {
-        (Some(entry), _) => Some(entry),
-        (None, Some(group)) => wikidata(http, MUSICBRAINZ_GROUP, &group)
-            .await
-            .map_err(|error| failures.push(error))
-            .ok()
-            .flatten(),
-        (None, None) => None,
-    };
+        });
     if let Some(entry) = entry {
+        let group = entry.release_group.clone();
+        let listeners = async {
+            match musicbrainz_listeners(http, id, album, group.as_deref()).await {
+                Ok(heard) => add(found, |ratings| ratings.listeners = heard.listeners),
+                Err(error) => fail(found, error),
+            }
+        };
+        tokio::join!(pages(http, entry, found), listeners);
+        return Ok(());
+    }
+    let heard = musicbrainz_listeners(http, id, album, None).await?;
+    if heard.listeners.is_some() {
+        add(found, |ratings| ratings.listeners = heard.listeners);
+    }
+    // An album Wikidata knows only by its MusicBrainz release group.
+    if let Some(group) = heard.group
+        && let Some(entry) = wikidata(http, MUSICBRAINZ_GROUP, &group).await?
+    {
+        pages(http, entry, found).await;
+    }
+    Ok(())
+}
+
+/// The pages `entry` links to, and the critics' scores in its article.
+async fn pages<F: FnMut(&AlbumRatings) + Send>(
+    http: &reqwest::Client,
+    entry: Entry,
+    found: &Mutex<Found<F>>,
+) {
+    add(found, |ratings| {
         ratings.aoty = entry
             .aoty
             .map(|id| format!("https://www.albumoftheyear.org/album/{id}"));
         ratings.rym = entry
             .rym
             .map(|id| format!("https://rateyourmusic.com/release/{id}/"));
-        if let Some(title) = entry.article {
-            match wikipedia_critics(http, &title).await {
-                Ok(Some(found)) => {
-                    ratings.metacritic = found.metacritic;
-                    ratings.aggregates = found.aggregates;
-                    ratings.reviews = found.reviews;
-                    ratings.article = Some(format!(
-                        "https://en.wikipedia.org/wiki/{}",
-                        urlencoding::encode(&title.replace(' ', "_"))
-                    ));
-                }
-                Ok(None) => {}
-                Err(error) => failures.push(error),
-            }
-        }
+    });
+    let Some(title) = entry.article else { return };
+    let mut critics = wikipedia_critics(http, &title).await;
+    if critics.is_err() {
+        critics = wikipedia_critics(http, &title).await;
     }
-    let found = ratings.has_scores() || ratings.aoty.is_some() || ratings.rym.is_some();
-    match failures.into_iter().next() {
-        Some(error) if !found => Err(error),
-        _ => Ok(ratings),
+    match critics {
+        Ok(Some(critics)) => add(found, |ratings| {
+            ratings.metacritic = critics.metacritic;
+            ratings.aggregates = critics.aggregates;
+            ratings.reviews = critics.reviews;
+            ratings.article = Some(format!(
+                "https://en.wikipedia.org/wiki/{}",
+                urlencoding::encode(&title.replace(' ', "_"))
+            ));
+        }),
+        Ok(None) => {}
+        Err(error) => fail(found, error),
     }
 }
 
@@ -220,17 +356,62 @@ fn entry_query(property: &str, value: &str) -> String {
     )
 }
 
+/// The album whose `property` is `value`: from Wikidata's search, or from
+/// its query service when the search gives no answer.
 async fn wikidata(http: &reqwest::Client, property: &str, value: &str) -> Result<Option<Entry>> {
     ensure!(
         is_spotify_id(value) || is_musicbrainz_id(value),
         "not an ID Wikidata is asked for: {value}"
     );
+    match wikidata_search(http, property, value).await {
+        Ok(entry) => Ok(entry),
+        Err(error) => {
+            log::debug!("Wikidata's search: {error:#}");
+            wikidata_query(http, property, value).await
+        }
+    }
+}
+
+async fn wikidata_search(
+    http: &reqwest::Client,
+    property: &str,
+    value: &str,
+) -> Result<Option<Entry>> {
+    let search = format!("haswbstatement:{property}={value}");
     let response = http
         .get(WIKIDATA)
+        .query(&[
+            ("action", "query"),
+            ("generator", "search"),
+            ("gsrsearch", search.as_str()),
+            ("gsrlimit", "5"),
+            ("prop", "revisions"),
+            ("rvprop", "content"),
+            ("rvslots", "main"),
+            ("format", "json"),
+            ("formatversion", "2"),
+        ])
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .timeout(TIMEOUT)
+        .send()
+        .await
+        .context("Wikidata could not be reached")?;
+    let status = response.status();
+    ensure!(status.is_success(), "Wikidata answered {status}");
+    searched_entry(&response.text().await?)
+}
+
+async fn wikidata_query(
+    http: &reqwest::Client,
+    property: &str,
+    value: &str,
+) -> Result<Option<Entry>> {
+    let response = http
+        .get(WIKIDATA_QUERY)
         .query(&[("query", entry_query(property, value).as_str())])
         .header(reqwest::header::USER_AGENT, USER_AGENT)
         .header(reqwest::header::ACCEPT, "application/sparql-results+json")
-        .timeout(TIMEOUT)
+        .timeout(QUERY_TIMEOUT)
         .send()
         .await
         .context("Wikidata could not be reached")?;
@@ -254,9 +435,7 @@ struct SparqlValue {
     value: String,
 }
 
-/// The entry in Wikidata's answer, or none when no item matched. Where the
-/// album has several entries on Album of the Year, the oldest is the album
-/// as first released.
+/// The entry in the query service's answer, or none when no item matched.
 fn entry(json: &str) -> Result<Option<Entry>> {
     let sparql: Sparql = serde_json::from_str(json).context("Wikidata's answer is unreadable")?;
     let rows = sparql.results.bindings;
@@ -264,28 +443,70 @@ fn entry(json: &str) -> Result<Option<Entry>> {
         return Ok(None);
     }
     let values = |name| column(&rows, name);
-    let aoty = values("aoty")
-        .into_iter()
-        .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
-        .min_by_key(|id| id.parse::<u64>().unwrap_or(u64::MAX))
-        .map(str::to_string);
-    // An album's page before a single's or an EP's of the same name.
-    let rym = values("rym")
-        .into_iter()
-        .filter(|id| is_rym_path(id))
-        .min_by_key(|id| !id.starts_with("album/"))
-        .map(str::to_string);
-    let release_group = values("group")
-        .into_iter()
-        .find(|id| is_musicbrainz_id(id))
-        .map(str::to_string);
-    let article = values("title").into_iter().next().map(str::to_string);
-    Ok(Some(Entry {
-        aoty,
-        rym,
-        release_group,
-        article,
-    }))
+    Ok(Some(Entry::of(
+        &values("aoty"),
+        &values("rym"),
+        &values("group"),
+        values("title").first().copied(),
+    )))
+}
+
+/// The entry in the answer of Wikidata's search, which holds the items found
+/// whole, or none when no item matched.
+fn searched_entry(json: &str) -> Result<Option<Entry>> {
+    let answer: WikiAnswer =
+        serde_json::from_str(json).context("Wikidata's answer is unreadable")?;
+    let items = answer
+        .contents()?
+        .iter()
+        .map(|content| serde_json::from_str(content))
+        .collect::<Result<Vec<serde_json::Value>, _>>()
+        .context("Wikidata's item is unreadable")?;
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let values = |property: &str| -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|item| item["claims"][property].as_array())
+            .flatten()
+            .filter(|claim| claim["rank"] != "deprecated")
+            .filter_map(|claim| claim["mainsnak"]["datavalue"]["value"].as_str())
+            .collect()
+    };
+    let title = items
+        .iter()
+        .find_map(|item| item["sitelinks"]["enwiki"]["title"].as_str());
+    Ok(Some(Entry::of(
+        &values("P7067"),
+        &values("P8392"),
+        &values(MUSICBRAINZ_GROUP),
+        title,
+    )))
+}
+
+impl Entry {
+    /// An entry from every value Wikidata has for the album. Where it has
+    /// several pages on Album of the Year, the oldest is the album as first
+    /// released.
+    fn of(aoty: &[&str], rym: &[&str], groups: &[&str], article: Option<&str>) -> Self {
+        let aoty = aoty
+            .iter()
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+            .min_by_key(|id| id.parse::<u64>().unwrap_or(u64::MAX));
+        // An album's page before a single's or an EP's of the same name.
+        let rym = rym
+            .iter()
+            .filter(|id| is_rym_path(id))
+            .min_by_key(|id| !id.starts_with("album/"));
+        let release_group = groups.iter().find(|id| is_musicbrainz_id(id));
+        Self {
+            aoty: aoty.map(|id| id.to_string()),
+            rym: rym.map(|id| id.to_string()),
+            release_group: release_group.map(|id| id.to_string()),
+            article: article.map(str::to_string),
+        }
+    }
 }
 
 /// The distinct values of the column `name` across Wikidata's rows, which
@@ -318,25 +539,49 @@ struct Heard {
     group: Option<String>,
 }
 
-/// The listeners' average for the release group `group`, or for the
-/// release MusicBrainz links to the Spotify album when `group` is unknown.
+/// The listeners' average for the release group `group`. While that is
+/// unknown, for the release MusicBrainz links to the Spotify album, or else
+/// for the release group with the album's title and artist.
 async fn musicbrainz_listeners(
     http: &reqwest::Client,
     spotify_id: &str,
+    album: &Wanted,
     group: Option<&str>,
 ) -> Result<Heard> {
     if let Some(group) = group.filter(|group| is_musicbrainz_id(group)) {
-        let Some(json) = musicbrainz(
-            http,
-            &format!("release-group/{group}"),
-            &[("inc", "ratings")],
-        )
-        .await?
-        else {
-            return Ok(Heard::default());
-        };
-        return group_heard(&json);
+        return musicbrainz_group(http, group).await;
     }
+    let linked = musicbrainz_linked(http, spotify_id).await?;
+    if linked.group.is_some() {
+        return Ok(linked);
+    }
+    let Some(search) = group_search(album) else {
+        return Ok(linked);
+    };
+    let Some(json) = musicbrainz(
+        http,
+        "release-group",
+        &[("query", search.as_str()), ("limit", "10")],
+    )
+    .await?
+    else {
+        return Ok(linked);
+    };
+    match named_group(&json, album)? {
+        Some(group) => musicbrainz_group(http, &group).await,
+        None => Ok(linked),
+    }
+}
+
+async fn musicbrainz_group(http: &reqwest::Client, group: &str) -> Result<Heard> {
+    let path = format!("release-group/{group}");
+    match musicbrainz(http, &path, &[("inc", "ratings")]).await? {
+        Some(json) => group_heard(&json),
+        None => Ok(Heard::default()),
+    }
+}
+
+async fn musicbrainz_linked(http: &reqwest::Client, spotify_id: &str) -> Result<Heard> {
     let link = format!("https://open.spotify.com/album/{spotify_id}");
     let Some(json) = musicbrainz(
         http,
@@ -388,21 +633,130 @@ async fn musicbrainz(
             .header(reqwest::header::USER_AGENT, USER_AGENT)
             .timeout(TIMEOUT)
             .send()
-            .await
-            .context("MusicBrainz could not be reached")?;
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+            .await;
+        // MusicBrainz turns requests away while it is busy, and leaves some
+        // unanswered.
+        let failure = match response {
+            Ok(response) => {
+                let status = response.status();
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(None);
+                }
+                if status.is_success() {
+                    match response.text().await {
+                        Ok(text) => return Ok(Some(text)),
+                        Err(error) => anyhow!(error).context("MusicBrainz broke off"),
+                    }
+                } else if status.as_u16() == 429 || status.is_server_error() {
+                    anyhow!("MusicBrainz answered {status}")
+                } else {
+                    bail!("MusicBrainz answered {status}")
+                }
+            }
+            Err(error) => anyhow!(error).context("MusicBrainz could not be reached"),
+        };
+        if attempt == MUSICBRAINZ_TRIES {
+            return Err(failure);
         }
-        // MusicBrainz turns requests away while it is busy.
-        if matches!(status.as_u16(), 429 | 503) && attempt < MUSICBRAINZ_TRIES {
-            tokio::time::sleep(MUSICBRAINZ_BUSY_WAIT * attempt).await;
-            continue;
-        }
-        ensure!(status.is_success(), "MusicBrainz answered {status}");
-        return Ok(Some(response.text().await?));
+        tokio::time::sleep(MUSICBRAINZ_BUSY_WAIT * attempt).await;
     }
     bail!("MusicBrainz is busy")
+}
+
+/// The search for the release group with the album's title and artist.
+fn group_search(album: &Wanted) -> Option<String> {
+    let quoted = |text: &str| text.replace(['"', '\\'], " ").trim().to_string();
+    let (title, artist) = (quoted(first_title(&album.title)), quoted(&album.artist));
+    (!title.is_empty() && !artist.is_empty())
+        .then(|| format!("releasegroup:\"{title}\" AND artist:\"{artist}\""))
+}
+
+/// The title of the album as first released: without a last remark in
+/// brackets that names an edition of it.
+fn first_title(title: &str) -> &str {
+    const EDITIONS: [&str; 10] = [
+        "deluxe",
+        "edition",
+        "remaster",
+        "version",
+        "expanded",
+        "bonus",
+        "anniversary",
+        "explicit",
+        "clean",
+        "reissue",
+    ];
+    let title = title.trim();
+    let Some(open) = title.rfind(['(', '[']) else {
+        return title;
+    };
+    let remark = title[open..].to_lowercase();
+    if open > 0
+        && title.ends_with([')', ']'])
+        && EDITIONS.iter().any(|edition| remark.contains(edition))
+    {
+        title[..open].trim_end()
+    } else {
+        title
+    }
+}
+
+/// `text` as it is compared: its letters and digits in lower case, or all of
+/// it where it has none.
+fn compared(text: &str) -> String {
+    let letters: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if letters.is_empty() {
+        text.trim().to_string()
+    } else {
+        letters
+    }
+}
+
+#[derive(Deserialize)]
+struct MusicBrainzSearch {
+    #[serde(rename = "release-groups", default)]
+    groups: Vec<MusicBrainzNamedGroup>,
+}
+
+#[derive(Deserialize)]
+struct MusicBrainzNamedGroup {
+    id: String,
+    title: String,
+    #[serde(rename = "primary-type", default)]
+    kind: Option<String>,
+    #[serde(rename = "artist-credit", default)]
+    artists: Vec<MusicBrainzCredit>,
+}
+
+#[derive(Deserialize)]
+struct MusicBrainzCredit {
+    #[serde(default)]
+    name: String,
+}
+
+/// The release group in MusicBrainz's search answer that is the album: by
+/// the same artist, with the same title, and of the same kind where one
+/// title names both an album and a single.
+fn named_group(json: &str, album: &Wanted) -> Result<Option<String>> {
+    let answer: MusicBrainzSearch =
+        serde_json::from_str(json).context("MusicBrainz's answer is unreadable")?;
+    let artist = compared(&album.artist);
+    let title = compared(first_title(&album.title));
+    let mut same: Vec<MusicBrainzNamedGroup> = answer
+        .groups
+        .into_iter()
+        .filter(|group| {
+            is_musicbrainz_id(&group.id)
+                && compared(first_title(&group.title)) == title
+                && group.artists.iter().any(|by| compared(&by.name) == artist)
+        })
+        .collect();
+    same.sort_by_key(|group| (group.kind.as_deref() == Some("Album")) == album.single);
+    Ok(same.into_iter().next().map(|group| group.id))
 }
 
 #[derive(Deserialize)]
@@ -479,35 +833,59 @@ fn linked_release(json: &str) -> Result<Option<String>> {
         .find(|id| is_musicbrainz_id(id)))
 }
 
+/// What the wikis answer a query for whole pages.
 #[derive(Deserialize)]
-struct WikipediaAnswer {
-    query: Option<WikipediaQuery>,
+struct WikiAnswer {
+    /// Named in an answer that is otherwise a success, as when the search is
+    /// overloaded.
+    error: Option<WikiError>,
+    query: Option<WikiQuery>,
 }
 
 #[derive(Deserialize)]
-struct WikipediaQuery {
+struct WikiError {
+    code: String,
+}
+
+impl WikiAnswer {
+    /// The text of every page found.
+    fn contents(self) -> Result<Vec<String>> {
+        if let Some(error) = self.error {
+            bail!("refused: {}", error.code);
+        }
+        let pages = self.query.map_or_else(Vec::new, |query| query.pages);
+        Ok(pages
+            .into_iter()
+            .filter_map(|page| page.revisions.into_iter().next())
+            .map(|revision| revision.slots.main.content)
+            .collect())
+    }
+}
+
+#[derive(Deserialize)]
+struct WikiQuery {
     #[serde(default)]
-    pages: Vec<WikipediaPage>,
+    pages: Vec<WikiPage>,
 }
 
 #[derive(Deserialize)]
-struct WikipediaPage {
+struct WikiPage {
     #[serde(default)]
-    revisions: Vec<WikipediaRevision>,
+    revisions: Vec<WikiRevision>,
 }
 
 #[derive(Deserialize)]
-struct WikipediaRevision {
-    slots: WikipediaSlots,
+struct WikiRevision {
+    slots: WikiSlots,
 }
 
 #[derive(Deserialize)]
-struct WikipediaSlots {
-    main: WikipediaSlot,
+struct WikiSlots {
+    main: WikiSlot,
 }
 
 #[derive(Deserialize)]
-struct WikipediaSlot {
+struct WikiSlot {
     #[serde(default)]
     content: String,
 }
@@ -534,13 +912,10 @@ async fn wikipedia_critics(http: &reqwest::Client, title: &str) -> Result<Option
         .context("Wikipedia could not be reached")?;
     let status = response.status();
     ensure!(status.is_success(), "Wikipedia answered {status}");
-    let answer: WikipediaAnswer = serde_json::from_str(&response.text().await?)
+    let answer: WikiAnswer = serde_json::from_str(&response.text().await?)
         .context("Wikipedia's answer is unreadable")?;
-    Ok(answer
-        .query
-        .and_then(|query| query.pages.into_iter().next())
-        .and_then(|page| page.revisions.into_iter().next())
-        .and_then(|revision| critics(&revision.slots.main.content)))
+    let article = answer.contents().context("Wikipedia")?.into_iter().next();
+    Ok(article.and_then(|text| critics(&text)))
 }
 
 /// What an article's ratings table says.
@@ -870,6 +1245,142 @@ mod tests {
         );
     }
 
+    /// Wikidata's search answers with whole items; an overloaded one says so
+    /// in an answer that is a success otherwise.
+    #[test]
+    fn wikidata_s_search_reads_like_its_query_service() {
+        let item = r#"{"claims":{
+            "P436":[{"rank":"normal","mainsnak":{"datavalue":{"value":"d9103c72-3807-4378-9ce7-b6f3e8fdd547"}}}],
+            "P7067":[{"rank":"deprecated","mainsnak":{"datavalue":{"value":"1"}}},
+                     {"rank":"normal","mainsnak":{"datavalue":{"value":"1315993"}}},
+                     {"rank":"normal","mainsnak":{"datavalue":{"value":"29250"}}},
+                     {"rank":"normal","mainsnak":{"snaktype":"novalue"}}]},
+            "sitelinks":{"enwiki":{"title":"To Pimp a Butterfly"}}}"#;
+        let answer = |content: &str| {
+            serde_json::json!({"query": {"pages": [
+                {"title": "Q1", "revisions": [{"slots": {"main": {"content": content}}}]}
+            ]}})
+            .to_string()
+        };
+        assert_eq!(
+            searched_entry(&answer(item)).unwrap(),
+            Some(Entry {
+                aoty: Some("29250".into()),
+                rym: None,
+                release_group: Some("d9103c72-3807-4378-9ce7-b6f3e8fdd547".into()),
+                article: Some("To Pimp a Butterfly".into()),
+            })
+        );
+        // An item with no claims has a list of them where others have a map.
+        let empty = searched_entry(&answer(r#"{"claims":[],"sitelinks":[]}"#)).unwrap();
+        assert_eq!(empty, Some(Entry::default()));
+        assert_eq!(searched_entry(r#"{"batchcomplete":true}"#).unwrap(), None);
+        assert!(
+            searched_entry(r#"{"error":{"code":"cirrussearch-too-busy-error","info":"busy"}}"#)
+                .is_err()
+        );
+    }
+
+    /// An album no database links to Spotify is found by its names, not
+    /// taken for another artist's or for its title track.
+    #[test]
+    fn musicbrainz_finds_an_album_by_title_and_artist() {
+        let album = Wanted {
+            title: "Heaven Knows (Deluxe Edition)".into(),
+            artist: "Björk \"B\"".into(),
+            ..Wanted::default()
+        };
+        assert_eq!(
+            group_search(&album).as_deref(),
+            Some("releasegroup:\"Heaven Knows\" AND artist:\"Björk  B\"")
+        );
+        let group = |id: char, title: &str, kind: &str, artist: &str| {
+            let id = format!("{}-3807-4378-9ce7-b6f3e8fdd547", id.to_string().repeat(8));
+            serde_json::json!({"id": id, "score": 100, "title": title,
+                "primary-type": kind, "artist-credit": [{"name": artist}]})
+        };
+        let answer = serde_json::json!({"release-groups": [
+            group('a', "Heaven Knows", "Album", "Somebody Else"),
+            group('b', "Heaven Knows", "Single", "BJÖRK B"),
+            group('c', "Heaven Knows Why", "Album", "Björk B"),
+            group('d', "Heaven Knows", "Album", "Björk B"),
+        ]})
+        .to_string();
+        let named = |single| {
+            let album = Wanted {
+                single,
+                ..album.clone()
+            };
+            named_group(&answer, &album).unwrap().unwrap()
+        };
+        assert!(named(false).starts_with('d'));
+        assert!(named(true).starts_with('b'));
+        assert_eq!(
+            named_group(r#"{"release-groups":[]}"#, &album).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn only_remarks_on_the_edition_are_left_out_of_titles() {
+        for (title, first) in [
+            ("Igor (Deluxe)", "Igor"),
+            ("Nevermind [30th Anniversary Edition]", "Nevermind"),
+            ("Red (Taylor's Version)", "Red"),
+            (
+                "(What's the Story) Morning Glory?",
+                "(What's the Story) Morning Glory?",
+            ),
+            ("Untitled (Rise)", "Untitled (Rise)"),
+            ("(Clean)", "(Clean)"),
+        ] {
+            assert_eq!(first_title(title), first);
+        }
+        assert_eq!(compared("÷"), "÷");
+        assert_eq!(compared("DAMN."), "damn");
+    }
+
+    /// Ratings are kept between runs, for a day while there are none yet.
+    #[test]
+    fn ratings_are_kept_on_disk_and_looked_up_again_when_old() {
+        let dir = std::env::temp_dir().join(format!("spotifast-ratings-{}", rand::random::<u64>()));
+        let id = "7ycBtnsMtyVbbwTfJwRjSP";
+        assert_eq!(kept(&dir, id), None);
+        let rated = AlbumRatings {
+            metacritic: Some(96),
+            reviews: vec![Review {
+                source: "Mojo".into(),
+                score: "4/5".into(),
+            }],
+            listeners: Some(Listeners {
+                average: 4.4,
+                votes: 65,
+            }),
+            ..AlbumRatings::default()
+        };
+        let aged = |days: u32| {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(dir.join(format!("{id}.json")))
+                .unwrap();
+            let day = Duration::from_secs(24 * 60 * 60 + 60);
+            file.set_modified(std::time::SystemTime::now() - day * days)
+                .unwrap();
+        };
+        keep(&dir, id, &rated);
+        aged(2);
+        assert_eq!(kept(&dir, id), Some((rated.clone(), true)));
+        aged(7);
+        assert_eq!(kept(&dir, id), Some((rated, false)));
+        keep(&dir, id, &AlbumRatings::default());
+        assert_eq!(kept(&dir, id), Some((AlbumRatings::default(), true)));
+        aged(1);
+        assert_eq!(kept(&dir, id), Some((AlbumRatings::default(), false)));
+        keep(&dir, "../../elsewhere", &AlbumRatings::default());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A page ID that could lead a link somewhere else is left out.
     #[test]
     fn wikidata_pages_that_could_lead_elsewhere_are_left_out() {
@@ -910,6 +1421,42 @@ mod tests {
         );
     }
 
+    /// A second look that has only part of the answer so far takes nothing
+    /// away.
+    #[test]
+    fn a_later_look_adds_to_what_is_known() {
+        let review = |source: &str| Review {
+            source: source.into(),
+            score: "8/10".into(),
+        };
+        let known = AlbumRatings {
+            metacritic: Some(80),
+            reviews: vec![review("NME")],
+            article: Some("https://en.wikipedia.org/wiki/A".into()),
+            aoty: Some("old".into()),
+            ..Default::default()
+        };
+        let links = AlbumRatings {
+            aoty: Some("new".into()),
+            rym: Some("found".into()),
+            ..Default::default()
+        };
+        let both = links.or(&known);
+        assert_eq!(both.metacritic, Some(80));
+        assert_eq!(both.reviews, [review("NME")]);
+        assert_eq!(both.aoty.as_deref(), Some("new"));
+        assert_eq!(both.rym.as_deref(), Some("found"));
+        // Another reading of the article stands alone.
+        let read_again = AlbumRatings {
+            reviews: vec![review("Clash")],
+            article: known.article.clone(),
+            ..Default::default()
+        };
+        let both = read_again.or(&known);
+        assert_eq!(both.metacritic, None);
+        assert_eq!(both.reviews, [review("Clash")]);
+    }
+
     #[test]
     fn only_ids_go_into_queries() {
         assert!(is_spotify_id("7ycBtnsMtyVbbwTfJwRjSP"));
@@ -930,7 +1477,21 @@ mod tests {
     async fn the_live_services_answer() {
         let http = crate::http::plain_client();
         // To Pimp a Butterfly: known to Wikidata by its Spotify ID.
-        let ratings = fetch(&http, "7ycBtnsMtyVbbwTfJwRjSP").await.unwrap();
+        let mut told = Vec::new();
+        let start = Instant::now();
+        let album = Wanted {
+            uri: "spotify:album:7ycBtnsMtyVbbwTfJwRjSP".into(),
+            title: "To Pimp a Butterfly".into(),
+            artist: "Kendrick Lamar".into(),
+            single: false,
+        };
+        let (ratings, failure) = fetch(&http, &album, |ratings| {
+            println!("{:?} {ratings:?}", start.elapsed());
+            told.push(ratings.clone());
+        })
+        .await;
+        assert!(failure.is_none(), "{failure:?}");
+        assert!(told.len() >= 3, "each source is told on by itself");
         assert_eq!(ratings.metacritic, Some(96), "{ratings:?}");
         assert!(ratings.reviews.len() >= 5, "{ratings:?}");
         assert!(ratings.listeners.is_some(), "{ratings:?}");

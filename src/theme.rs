@@ -331,6 +331,7 @@ pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
     egui_extras::install_image_loaders(ctx);
     fastframe_icons::install::<Icon>(ctx);
+    fastframe_icons::install::<Logo>(ctx);
     fastframe_titlebar::install(ctx);
     // Colour emoji over every text egui draws (see `crate::emoji`).
     ctx.add_plugin(fastframe_emoji::EmojiPlugin::default());
@@ -567,6 +568,17 @@ fastframe_icons::icons! {
         WifiOff => "wifi-off",
         X => lucide "x",
         Zap => "zap",
+    }
+}
+
+fastframe_icons::icons! {
+    /// The logos of other websites, in their own colours: drawn with a white
+    /// tint.
+    pub enum Logo {
+        prefix: "spotifast-logo-",
+        directory: "../assets/logos/",
+        AlbumOfTheYear => "album-of-the-year",
+        RateYourMusic => "rate-your-music",
     }
 }
 

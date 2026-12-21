@@ -133,6 +133,13 @@ struct State {
     /// Why the route failed, for the log and for nothing else.
     fault: Mutex<Option<String>>,
     playing: AtomicBool,
+    /// Soloist says it plays, as opposed to buffering or anything else.
+    sounding: AtomicBool,
+    /// How long, in milliseconds, the system's meter has heard nothing from
+    /// a playing Soloist; `u32::MAX` while that is not known.
+    quiet_ms: AtomicU32,
+    /// It is silent there because it plays on some other output.
+    elsewhere: AtomicBool,
     volume: AtomicU8,
     /// How far our queue puts the sound behind Soloist's clock.
     delay_ms: AtomicU32,
@@ -158,6 +165,9 @@ impl State {
             failed: AtomicBool::new(false),
             fault: Mutex::new(None),
             playing: AtomicBool::new(false),
+            sounding: AtomicBool::new(false),
+            quiet_ms: AtomicU32::new(u32::MAX),
+            elsewhere: AtomicBool::new(false),
             volume: AtomicU8::new(0),
             delay_ms: AtomicU32::new(0),
             #[cfg(all(feature = "soloist-native-audio", target_os = "macos"))]
@@ -328,6 +338,18 @@ impl Bridge {
     pub fn playing(&self) -> bool {
         self.state.playing.load(Ordering::Acquire)
     }
+    /// How long a playing Soloist has been sending nothing to the output,
+    /// where the system's meter can tell: only on Windows, once it has heard
+    /// Soloist there.
+    pub fn silence(&self) -> Option<super::stall::Silence> {
+        match self.state.quiet_ms.load(Ordering::Acquire) {
+            u32::MAX => None,
+            ms => Some(super::stall::Silence {
+                lasted: Duration::from_millis(ms.into()),
+                elsewhere: self.state.elsewhere.load(Ordering::Relaxed),
+            }),
+        }
+    }
     /// How far behind Soloist's reported position the sound is.
     pub fn delay_ms(&self) -> u32 {
         self.state.delay_ms.load(Ordering::Relaxed)
@@ -359,6 +381,9 @@ impl Bridge {
                 .report(volume.min(100) as u8, Instant::now());
         }
         if let Some(status) = message["status"].as_str() {
+            self.state
+                .sounding
+                .store(status == "playing", Ordering::Release);
             match status {
                 "playing" | "buffering" => self.state.playing.store(true, Ordering::Release),
                 "idle" | "paused" => self.state.playing.store(false, Ordering::Release),
@@ -367,6 +392,7 @@ impl Bridge {
         }
         if message["is_active"] == false {
             self.state.playing.store(false, Ordering::Release);
+            self.state.sounding.store(false, Ordering::Release);
         }
     }
 }

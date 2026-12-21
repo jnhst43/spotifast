@@ -20,7 +20,7 @@ pub mod player_bar;
 mod prerelease;
 pub mod queue;
 pub mod radio;
-mod ratings;
+pub mod ratings;
 pub mod search;
 pub mod settings;
 pub mod show;

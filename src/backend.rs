@@ -958,7 +958,7 @@ pub enum Command {
     },
     /// Look up critics' and listeners' ratings of the album with this URI
     /// on Wikidata, Wikipedia and MusicBrainz.
-    AlbumRatings(String),
+    AlbumRatings(Box<crate::ratings::Wanted>),
     /// Read what friends are listening to through the streaming session,
     /// for the app's request generation.
     FriendActivity(u64),
@@ -1050,6 +1050,16 @@ pub struct LyricsRequest {
     /// The local file a `spotify:local:` track plays from, whose own
     /// lyrics come before LRCLIB's.
     pub local_file: Option<std::path::PathBuf>,
+}
+
+/// Where the look for an album's ratings stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RatingsLook {
+    /// More may come.
+    Going,
+    Done,
+    /// A source could not be asked, so something may be missing.
+    Failed,
 }
 
 pub enum Event {
@@ -1204,7 +1214,9 @@ pub enum Event {
     /// The ratings of the album `uri`, or why none could be looked up.
     AlbumRatings {
         uri: String,
-        result: Result<crate::ratings::AlbumRatings, String>,
+        /// All that is known so far.
+        ratings: crate::ratings::AlbumRatings,
+        look: RatingsLook,
     },
     /// Saved shows that Spotify's metadata marks as audiobooks. librespot
     /// cannot play them, so the Podcasts shelf leaves them out.
@@ -2940,7 +2952,7 @@ impl Worker {
                 }
                 Command::UserNames(ids) => self.fetch_user_names(ids),
                 Command::PlayCounts { uri, generation } => self.fetch_play_counts(uri, generation),
-                Command::AlbumRatings(uri) => self.fetch_album_ratings(uri),
+                Command::AlbumRatings(album) => self.fetch_album_ratings(*album),
                 Command::Canvas(uri) => self.fetch_canvas(uri),
                 Command::Producers(uri) => self.fetch_producers(uri),
                 Command::FriendActivity(generation) => self.fetch_friend_activity(generation),
@@ -5174,23 +5186,51 @@ impl Worker {
         });
     }
 
-    fn fetch_album_ratings(&self, uri: String) {
+    /// Looks up what critics and listeners made of `album`. What an earlier
+    /// look found shows at once; a new one shows each score as it comes in.
+    fn fetch_album_ratings(&self, album: crate::ratings::Wanted) {
         let http = self.http.client();
+        let dir = self.dirs.ratings_cache_dir();
         let events = self.events.clone();
         let waker = self.waker.clone();
         tokio::spawn(async move {
-            let result = match (http, uri.strip_prefix("spotify:album:")) {
-                (Ok(http), Some(id)) => crate::ratings::fetch(&http, id)
-                    .await
-                    .map_err(|error| format!("{error:#}")),
-                (Err(error), _) => Err(error),
-                (_, None) => Err(format!("{uri} is not an album")),
+            let send = |ratings: &crate::ratings::AlbumRatings, look| {
+                let _ = events.send(Event::AlbumRatings {
+                    uri: album.uri.clone(),
+                    ratings: ratings.clone(),
+                    look,
+                });
+                waker.wake();
             };
-            if let Err(error) = &result {
-                log::info!("no album ratings for {uri}: {error}");
+            let id = album.uri.strip_prefix("spotify:album:").unwrap_or_default();
+            let kept = crate::ratings::kept(&dir, id);
+            match &kept {
+                Some((ratings, true)) => return send(ratings, RatingsLook::Done),
+                Some((ratings, false)) => send(ratings, RatingsLook::Going),
+                None => {}
             }
-            let _ = events.send(Event::AlbumRatings { uri, result });
-            waker.wake();
+            let (found, failure) = match http {
+                Ok(http) => {
+                    crate::ratings::fetch(&http, &album, |found| {
+                        if kept.is_none() {
+                            send(found, RatingsLook::Going);
+                        }
+                    })
+                    .await
+                }
+                Err(error) => (Default::default(), Some(anyhow::anyhow!(error))),
+            };
+            match failure {
+                None => {
+                    crate::ratings::keep(&dir, id, &found);
+                    send(&found, RatingsLook::Done);
+                }
+                Some(error) => {
+                    log::info!("album ratings for {} are incomplete: {error:#}", album.uri);
+                    let ratings = kept.map_or(found, |(ratings, _)| ratings);
+                    send(&ratings, RatingsLook::Failed);
+                }
+            }
         });
     }
 

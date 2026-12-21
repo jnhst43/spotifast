@@ -822,13 +822,15 @@ artist page then shows first.
 ## Album ratings
 
 Under an album's title, Spotifast shows what critics and listeners made of
-it: Metacritic's average, coloured as Metacritic colours it, other averages
-such as AnyDecentMusic?'s, and the average of MusicBrainz listeners, out of
-5. A line below names single critics' scores; hover over it to see them all,
-or click it to read the album's Wikipedia article, where they come from.
-The **Album of the Year** and **Rate Your Music** buttons open the album
-there in your browser, or a search for it when its page is not known. Those
-two sites let no app read their scores, so the app never contacts them.
+it, with a tile for each score that counts most: Metacritic's average,
+Pitchfork's review, other averages such as AnyDecentMusic?'s, and the average
+of MusicBrainz listeners, out of 5. Green is good, yellow mixed and red bad,
+as Metacritic colours scores. A line below names the other critics' scores, as
+many as fit; hover over it to see them all. Click it, or Pitchfork's tile, to
+read the album's Wikipedia article, where they come from. The logos of Album
+of the Year and Rate Your Music open the album there in your browser, or a
+search for it when its page is not known. Those two sites let no app read
+their scores, so the app never contacts them.
 [How it connects](/how-it-connects/#album-ratings) lists what is asked.
 
 ## Discography
@@ -890,8 +892,11 @@ address it may reach you at, and Spotifast sends it along with its name.
 
 Lyrics timed word by word fill in as each word is sung, like karaoke, with a
 soft edge that sweeps through each word. Backing vocals sit smaller under
-their line, and a second singer's lines keep to the right. A `.lrc` file
-with a time before each word is shown the same way. Lyrics timed only line
+their line, and a second singer's lines keep to the right. Words that were
+timed to another release of the song are moved into step with Spotify's own
+line times, where Spotify has them. A word a source timed too short to be
+sung, as some time a line's last word, fills over as long as it takes to say. A `.lrc` file with a time before each word
+is shown the same way. Lyrics timed only line
 by line fill in word by word too: Spotifast spreads each line's words over
 the time before the next line, by how long each word takes to say. That
 timing is an estimate, so those words move less, and the lyrics still count

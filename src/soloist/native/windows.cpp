@@ -7,9 +7,13 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
+#include <audiopolicy.h>
+#include <endpointvolume.h>
+#include <tlhelp32.h>
 #include <wrl.h>
 #include <wrl/implements.h>
 #include <algorithm>
+#include <string>
 #include <vector>
 using namespace Microsoft::WRL;
 namespace {
@@ -128,6 +132,67 @@ extern "C" int spotifast_soloist_audio(uint32_t pid, void *context, Control cont
         }
     } catch (HRESULT error) { result = static_cast<int>(error); }
       catch (...) { result = static_cast<int>(E_FAIL); }
+    CoUninitialize();
+    return result;
+}
+
+// Reads the system's peak meters of the PID's sessions, and its descendants',
+// on the default output. A meter reading is no capture: nothing is recorded,
+// and Windows asks for no microphone.
+extern "C" float spotifast_soloist_output_peak(uint32_t pid) {
+    HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com)) return -2.f;
+    float result = -1.f;
+    try {
+        std::vector<DWORD> tree{pid};
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            std::vector<std::pair<DWORD, DWORD>> parents;
+            PROCESSENTRY32W entry{};
+            entry.dwSize = sizeof entry;
+            for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry))
+                parents.emplace_back(entry.th32ProcessID, entry.th32ParentProcessID);
+            CloseHandle(snapshot);
+            for (size_t i = 0; i < tree.size() && tree.size() < 64; ++i)
+                for (const auto &[child, parent] : parents)
+                    if (parent == tree[i] && std::find(tree.begin(), tree.end(), child) == tree.end())
+                        tree.push_back(child);
+        }
+        ComPtr<IMMDeviceEnumerator> devices;
+        check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices)));
+        std::vector<std::wstring> seen;
+        for (ERole role : {eConsole, eMultimedia}) {
+            ComPtr<IMMDevice> device;
+            if (FAILED(devices->GetDefaultAudioEndpoint(eRender, role, &device))) continue;
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(device->GetId(&id)) && id) {
+                std::wstring name(id);
+                CoTaskMemFree(id);
+                if (std::find(seen.begin(), seen.end(), name) != seen.end()) continue;
+                seen.push_back(name);
+            }
+            ComPtr<IAudioSessionManager2> manager;
+            check(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                   reinterpret_cast<void **>(manager.GetAddressOf())));
+            ComPtr<IAudioSessionEnumerator> sessions;
+            check(manager->GetSessionEnumerator(&sessions));
+            int count = 0;
+            check(sessions->GetCount(&count));
+            for (int i = 0; i < count; ++i) {
+                ComPtr<IAudioSessionControl> control;
+                ComPtr<IAudioSessionControl2> session;
+                DWORD owner = 0;
+                if (FAILED(sessions->GetSession(i, &control)) || FAILED(control.As(&session)) ||
+                    FAILED(session->GetProcessId(&owner)))
+                    continue;
+                if (std::find(tree.begin(), tree.end(), owner) == tree.end()) continue;
+                ComPtr<IAudioMeterInformation> meter;
+                float peak = 0.f;
+                if (FAILED(control.As(&meter)) || FAILED(meter->GetPeakValue(&peak))) continue;
+                result = std::max(result, peak);
+            }
+        }
+    } catch (HRESULT) { result = -2.f; }
     CoUninitialize();
     return result;
 }

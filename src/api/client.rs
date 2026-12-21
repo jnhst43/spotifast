@@ -737,11 +737,16 @@ impl ApiClient {
     }
 
     pub async fn playback_state(&self) -> Result<Option<PlaybackState>> {
-        self.get_optional(
-            "/me/player",
-            &[("additional_types", "track,episode".to_string())],
-        )
-        .await
+        let state: Option<PlaybackState> = self
+            .get_optional(
+                "/me/player",
+                &[("additional_types", "track,episode".to_string())],
+            )
+            .await?;
+        Ok(state.map(|state| PlaybackState {
+            taken_at: Some(std::time::Instant::now()),
+            ..state
+        }))
     }
 
     pub async fn queue(&self) -> Result<Queue> {

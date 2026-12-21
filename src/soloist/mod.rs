@@ -1,6 +1,7 @@
 //! Optional, user-installed Spotify Soloist. Spotifast owns only the child it
 //! started, and keeps its files and credentials separate from librespot.
 mod audio;
+mod clock;
 pub mod install;
 mod owned;
 #[cfg(target_os = "linux")]
@@ -8,6 +9,7 @@ mod priority;
 mod protocol;
 pub mod quality;
 mod redact;
+mod stall;
 mod volume;
 use crate::{
     credentials::{Grant, Lease},
@@ -682,8 +684,11 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
     keep_output(
         &data.join("soloist-output.log"),
         redact::Redaction::new(&key.value, &key.account),
-        notify,
-        &listening,
+        Watch {
+            notify: notify.clone(),
+            listening: listening.clone(),
+            client: client.clone(),
+        },
         outputs,
     )
     .await;
@@ -749,6 +754,7 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         let mut rebuilt_at: Option<Instant> = None;
         let mut source_volume = volume::SourceVolume::default();
         let mut listening_volume = volume::ListeningVolume::default();
+        let mut stall = stall::Stall::default();
         let mut idle = false;
         let mut active = true;
         let mut player_idle = false;
@@ -786,6 +792,9 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                     // playing into nothing: only starting it again helps.
                     if bridge.routed() { rebuilt_at = None; }
                     client.audio_delay(bridge.delay_ms());
+                    if logged_in && stall.suspect(bridge.silence(), Instant::now()) {
+                        reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
+                    }
                     if rebuilt_at.is_some_and(|at| at.elapsed() >= REROUTE_LIMIT) && bridge.playing() {
                         log::warn!("Soloist did not return to its rebuilt audio route");
                         bail!(Failure::AudioLost);
@@ -852,6 +861,14 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                         let (restore, kept) = listening_volume.observe(&message, logged_in && !owned, output_volume, Instant::now());
                         if kept { notify(Update::OutputVolume); }
                         if let Some(bridge) = &bridge { bridge.update(&message); }
+                        if message["type"] == "playback_state"
+                            && let Some(mend) = stall.mend(&message, client.ahead(&message), Instant::now())
+                        {
+                            let position_ms = mend.position_ms;
+                            log::info!("Soloist {}; seeking to {position_ms} ms to open its output again",
+                                if mend.elsewhere { "is not on the system's default output" } else { "plays, but nothing is heard" });
+                            reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"seek", "position_ms":position_ms})).await?;
+                        }
                         if let Some(volume) = restore {
                             reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"set_volume", "volume":volume})).await?;
                             reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
@@ -1004,8 +1021,7 @@ mod exit_guard {
 async fn keep_output(
     path: &std::path::Path,
     redaction: redact::Redaction,
-    notify: &Notify,
-    listening: &Arc<tokio::sync::Notify>,
+    watch: Watch,
     outputs: Vec<Output>,
 ) {
     let Ok(file) = tokio::fs::File::create(path).await else {
@@ -1013,10 +1029,6 @@ async fn keep_output(
     };
     let file = Arc::new(tokio::sync::Mutex::new((file, 0)));
     let redaction = Arc::new(redaction);
-    let watch = Watch {
-        notify: notify.clone(),
-        listening: listening.clone(),
-    };
     for output in outputs {
         tokio::spawn(copy_output(
             output,
@@ -1188,6 +1200,7 @@ fn plain(line: &str) -> Cow<'_, str> {
 struct Watch {
     notify: Notify,
     listening: Arc<tokio::sync::Notify>,
+    client: Client,
 }
 
 const OUTPUT_LIMIT: usize = 1 << 20;
@@ -1224,6 +1237,9 @@ async fn copy_output(
         }
         if let Some(stream) = reader.line(&line) {
             (watch.notify)(Update::Stream(Some(stream)));
+        }
+        if watch.client.heard(&line) {
+            (watch.notify)(Update::Changed { queue: false });
         }
         let line = format!("{}\n", redaction.line(&line));
         let mut file = file.lock().await;
@@ -1382,12 +1398,25 @@ mod tests {
         let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = updates.clone();
         let listening = Arc::new(tokio::sync::Notify::new());
+        // A song Soloist says it plays, not heard yet.
+        let client = Client::default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let song = serde_json::json!({
+            "status": "playing",
+            "position": {"position_ms": 700, "timestamp_ms": now, "speed": 1},
+            "item": {"uri": "spotify:track:a"},
+        });
+        assert_eq!(client.ahead(&song), 0);
         let copy = tokio::spawn(copy_output(
             stream,
             Arc::new(redact::Redaction::new("secret", "listener")),
             Watch {
                 notify: Arc::new(move |update| seen.lock().unwrap().push(update)),
                 listening: listening.clone(),
+                client: client.clone(),
             },
             Arc::new(tokio::sync::Mutex::new((file, 0))),
         ));
@@ -1401,12 +1430,14 @@ mod tests {
                   \ttrack_uri: spotify:track:a\n\
                   \tcodec: flac\n\
                   \tbitrate: 1400000 bits/s\n\
-                  \tsample rate: 44100 Hz\n",
+                  \tsample rate: 44100 Hz\n\
+                  onAudioProgress: stp 0001, timepoint 1/1\n",
             )
             .await
             .unwrap();
         drop(child);
         copy.await.unwrap();
+        assert!((600..1_600).contains(&client.ahead(&song)));
         let kept = tokio::fs::read_to_string(&path).await.unwrap();
         tokio::fs::remove_file(&path).await.unwrap();
         assert!(kept.starts_with("started with <key>\napi: websocket server listening on 127.0.0.1:50389\nlogged in as <account>\n"));

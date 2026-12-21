@@ -784,6 +784,11 @@ pub struct PlaybackState {
     pub item: Option<PlayableItem>,
     #[serde(default)]
     pub currently_playing_type: Option<String>,
+    /// When `progress_ms` was the place in the song: as the answer came in,
+    /// not when the app got round to it. A little ahead for a song that is
+    /// about to be heard from its start.
+    #[serde(skip)]
+    pub taken_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

@@ -370,6 +370,30 @@ controls affect capture too, so they cannot supply a separate output fader. Wind
 refers to endpoint volume, which affects other apps as well. Spotifast leaves
 that system control alone.
 
+On Windows, Soloist sometimes goes on playing a song, its clock moving, while
+nothing reaches the speakers. Pausing and playing do not bring the sound back;
+a seek does, because it opens Soloist's output again. Spotifast watches for
+this with the system's peak meter of Soloist's sessions on the default output,
+read twice a second while Soloist plays. Reading a meter is not capture, so
+Windows asks for nothing. When Soloist has played three seconds of silence at a
+volume of 5% or more, Spotifast seeks to the place Soloist is at, which costs a
+moment of rebuffering. It does this at most once a song and once a minute, and
+never in a song's first 2 seconds or last 15, where silence is common.
+
+The same seek follows a change of the default output, such as headphones that
+connect: when Soloist has played for a second on an output that is no longer
+the default one, Spotifast seeks at once, and once more if that did not move
+the sound. It acts only once the meter has heard Soloist on the default output
+at least once, so a Soloist sent to another output on purpose is left there.
+Each seek is written to the log.
+
+Soloist reports a song's position from the moment it hands the song to its
+output, not from the moment it is heard. A song that follows another without a
+gap is reported about 1 second ahead of the sound, one that had to load first
+about half a second, until a pause or a seek. Spotifast takes the first moment
+heard from Soloist's own output and corrects the position with it, so lyrics
+and the progress bar follow the sound.
+
 Spotify lists capabilities such as Smart Shuffle, Jam and crossfade for its
 player. Spotifast only offers controls exposed by the documented Soloist API;
 those names alone do not establish an integration.

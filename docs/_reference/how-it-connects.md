@@ -306,8 +306,9 @@ song whose audio does not arrive is skipped as before.
   Music, and its Spotify ID to the AMLL TTML database on
   raw.githubusercontent.com ([Lyrics from several sources](#lyrics-from-several-sources)). When an
   album's page opens, it sends the album's Spotify ID to Wikidata, its
-  Spotify link or MusicBrainz ID to MusicBrainz, and the title of its
-  English Wikipedia article to Wikipedia ([Album ratings](#album-ratings)).
+  MusicBrainz ID, or its Spotify link, title and artist, to MusicBrainz, and
+  the title of its English Wikipedia article to Wikipedia
+  ([Album ratings](#album-ratings)).
   It also checks
   api.github.com once a day for updates. You can turn off automatic checks in
   Settings, or request one there at any time. On macOS, **Check for Updates**
@@ -829,28 +830,45 @@ cached for a month, and "no lyrics" for a week. A failure of theirs or
 Spotify's is not shown: only LRCLIB's failure shows, and only when no source
 found anything.
 
+Words timed one by one may have been timed to another release of the song and
+run early or late. Spotify's lines are matched to the very recording that
+plays, so they are the measure: where at least six of the lines both have, and
+half of them all, start with the same words, Spotifast compares the starts. When
+the middle difference is 0.2 seconds or more, each line moves by the middle
+difference of the five shared line starts nearest to it. Lyrics that fit
+already stay as they are, and so do songs without timed lines from Spotify.
+Spotify's lines are off themselves in some songs, so words also stay as they
+are when LRCLIB's lines, timed by someone else, are nearer to them than to
+Spotify's. The words show as soon as they are found; when the lines come later,
+within ten seconds, they move then.
+
 ## Album ratings
 
 An album's page shows what critics and listeners made of the album, from
-open sources that let apps read them. It is looked up once, when the page
-first opens; a look that failed is tried again on a visit a minute later.
+open sources that let apps read them. It is looked up when the page first
+opens, and every score shows as soon as it is in. The answer is kept in the
+cache directory for a week, or for a day when nobody had rated the album yet.
+A look that failed keeps what it found, and is made again after 30 seconds
+while the page is open.
 
-- Wikidata, at query.wikidata.org, by the album's Spotify ID: one query
-  answers with the album's English Wikipedia article, its MusicBrainz
-  release group, and its pages on Album of the Year and Rate Your Music.
-- MusicBrainz, at musicbrainz.org, by that release group, or else by the
-  album's Spotify link and the release MusicBrainz links to it: the average
-  of its listeners' ratings, out of 5. Requests leave at least a second
-  apart, and a busy answer is asked again twice, as MusicBrainz asks. An
-  album Wikidata did not know by its Spotify ID is then asked for by its
-  release group.
+- Wikidata, by the album's Spotify ID: its English Wikipedia article, its
+  MusicBrainz release group, and its pages on Album of the Year and Rate Your
+  Music. The search at www.wikidata.org is asked first, as it answers in half
+  a second; when it is overloaded, the query service at query.wikidata.org is.
+- MusicBrainz, at musicbrainz.org, by that release group; or else by the
+  album's Spotify link and the release MusicBrainz links to it; or else by
+  the album's title and artist, which must both match: the average of its
+  listeners' ratings, out of 5. Requests leave at least a second apart, and a
+  busy answer is asked again twice, as MusicBrainz asks. An album Wikidata did
+  not know by its Spotify ID is then asked for by its release group.
 - English Wikipedia, at en.wikipedia.org, by the article's title: the
   article's ratings table gives Metacritic's average, other averages such as
-  AnyDecentMusic?'s, and single critics' scores.
+  AnyDecentMusic?'s, and single critics' scores, Pitchfork's among them. It is
+  asked at the same time as MusicBrainz.
 
 Album of the Year and Rate Your Music offer apps no way to read their scores
 and do not allow reading their pages by program, so Spotifast never contacts
-them: their buttons open the album's page there, or a search for the album
+them: their logos open the album's page there, or a search for the album
 when Wikidata knows no page, in the browser. All three sources go through
 the proxy, like every other request.
 

@@ -1346,8 +1346,8 @@ pub enum Action {
     /// Read page metadata after drawing, with the existing per-URI retry guard.
     RequestPlayCounts(String),
     /// Look up what critics and listeners made of the album with this URI,
-    /// once, and again a minute after a failed look.
-    RequestAlbumRatings(String),
+    /// once, and again half a minute after a failed look.
+    RequestAlbumRatings(Box<crate::ratings::Wanted>),
     SetPrereleaseSaved {
         uri: String,
         saved: bool,

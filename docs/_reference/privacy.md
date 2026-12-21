@@ -74,23 +74,25 @@ Spotifast connects only to the services below.
     interface.music.163.com, a service run from China, to find the song and
     its lyrics. When it finds the song, the AMLL TTML database is also asked
     for that song's NetEase ID.
-- **Album ratings.** When an album's page opens, Spotifast looks up once
-  what critics and listeners made of the album, and again only after a
-  failed look. Nothing identifying you is included.
-  - **Wikidata** receives the album's Spotify ID at query.wikidata.org and
-    answers with its English Wikipedia article and its pages on Album of
-    the Year and Rate Your Music. An album it does not know by its Spotify
-    ID is asked for again by its MusicBrainz ID.
-  - **MusicBrainz** receives the album's Spotify link, or its MusicBrainz ID
-    when Wikidata knows it, at musicbrainz.org, and answers with the
-    average of its listeners' ratings. Requests leave a second apart, as
-    MusicBrainz asks.
+- **Album ratings.** When an album's page opens, Spotifast looks up what
+  critics and listeners made of the album, and keeps the answer in the cache
+  directory for a week, or for a day when nobody had rated the album yet.
+  Nothing identifying you is included.
+  - **Wikidata** receives the album's Spotify ID at www.wikidata.org, and at
+    query.wikidata.org when that is overloaded, and answers with its English
+    Wikipedia article and its pages on Album of the Year and Rate Your Music.
+    An album it does not know by its Spotify ID is asked for again by its
+    MusicBrainz ID.
+  - **MusicBrainz** receives the album's MusicBrainz ID when Wikidata knows
+    it, or else the album's Spotify link, and its title and artist when the
+    link is not known, at musicbrainz.org. It answers with the average of its
+    listeners' ratings. Requests leave a second apart, as MusicBrainz asks.
   - **Wikipedia** receives the article's title at en.wikipedia.org and
     answers with the article, whose ratings table holds Metacritic's
     average and single critics' scores.
 
   Album of the Year and Rate Your Music are never contacted by the app:
-  their buttons open the album's page there, or a search for it, in your
+  their logos open the album's page there, or a search for it, in your
   browser.
 - **GitHub.** Once a day, Spotifast asks GitHub for the latest release. You
   can turn automatic checks off in Settings. Downloading an update, and the

@@ -5,7 +5,8 @@
 //! words timed one by one, for karaoke, over timed lines, and timed lines
 //! over words without timing. Among answers of one quality, a source that
 //! knows the track by its ID comes before one that searches for it by name
-//! (`trust`).
+//! (`trust`). Words timed to another release of the song are moved into step
+//! with Spotify's lines (`align`).
 //!
 //! The [AMLL TTML DB](https://github.com/amll-dev/amll-ttml-db) keeps
 //! hand-timed words by Spotify and NetEase track ID. NetEase Cloud Music
@@ -17,6 +18,7 @@
 //! Track length is the strongest signal for distinguishing versions with the
 //! same title.
 
+mod align;
 mod amll;
 mod lrcred;
 mod netease;
@@ -49,6 +51,9 @@ const MAX_DRIFT_SECS: f64 = 30.0;
 const RATE_LIMIT_RETRIES: u32 = 3;
 const SERVICE_RETRIES: u32 = 1;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the best lyrics, on screen by then, wait for the line times of
+/// Spotify and LRCLIB to be checked against.
+const LINES_WAIT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Any longer and the song may have moved on; the error shows instead,
 /// and a click on it asks again.
@@ -358,6 +363,32 @@ impl Lyrics {
         self
     }
 
+    /// These lyrics with words timed too short to be sung, as some sources
+    /// time a line's last word, held as long as they take to say, up to the
+    /// next word or line. Otherwise they light up at once.
+    pub fn with_short_words_held(mut self) -> Self {
+        let starts: Vec<Option<u32>> = self.lines.iter().map(|line| line.at_ms).collect();
+        for (index, line) in self.lines.iter_mut().enumerate() {
+            if line.estimated {
+                continue;
+            }
+            let next = line.at_ms.and_then(|at| {
+                starts[index + 1..]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|next| *next > at)
+            });
+            hold_short_words(&mut line.syllables, next);
+            hold_short_words(&mut line.background, next);
+            let end = line.syllables.iter().map(|s| s.end_ms).max();
+            if let (Some(line_end), Some(end)) = (&mut line.end_ms, end) {
+                *line_end = (*line_end).max(end);
+            }
+        }
+        self
+    }
+
     /// These lyrics with the ad-libs a timed line writes in parentheses, as
     /// in "with me (She was tryna lay in wit me)", sung as its backing
     /// vocals instead: under the line, opening as it is sung, as a source
@@ -625,6 +656,9 @@ fn rank(lyrics: &Lyrics, source: Source) -> Rank {
 /// their candidate's. Nothing found is `Ok(None)`, unless a decisive source
 /// failed. While better answers may still come, `sooner` sees each timed
 /// answer that beats those before it, so it can be shown in the meantime.
+/// Words timed one by one are moved into step with Spotify's lines
+/// unless LRCLIB's confirm them as they are (`align`), for which the two are
+/// given [`LINES_WAIT`] more.
 pub async fn best_of(
     candidates: Vec<Candidate<'_>>,
     mut sooner: impl FnMut(&Lyrics),
@@ -643,13 +677,29 @@ pub async fn best_of(
             .collect();
     let mut best: Option<(Rank, Lyrics)> = None;
     let mut failure = None;
-    while let Some((source, decisive, answer)) = answers.next().await {
+    let (mut spotify, mut lrclib) = (None, None);
+    let mut late: Option<tokio::time::Instant> = None;
+    loop {
+        let answer = match late {
+            None => answers.next().await,
+            Some(late) => tokio::time::timeout_at(late, answers.next())
+                .await
+                .unwrap_or_default(),
+        };
+        let Some((source, decisive, answer)) = answer else {
+            break;
+        };
         if let Some(at) = waiting.iter().position(|held| *held == source) {
             waiting.swap_remove(at);
         }
         let mut improved = false;
         match answer {
             Ok(Some(mut lyrics)) => {
+                match source {
+                    Source::Spotify if lyrics.synced => spotify = Some(lyrics.clone()),
+                    Source::Lrclib if lyrics.synced => lrclib = Some(lyrics.clone()),
+                    _ => {}
+                }
                 let source = *lyrics.source.get_or_insert(source);
                 let rank = rank(&lyrics, source);
                 if best.as_ref().is_none_or(|(held, _)| rank < *held) {
@@ -671,17 +721,39 @@ pub async fn best_of(
         let settled =
             answers.is_empty() || waiting.iter().all(|source| best_possible(*source) >= *held);
         if settled {
-            break;
+            let move_to = |lines| align::aligned(lyrics, lines, None);
+            let open = waiting.contains(&Source::Spotify)
+                || waiting.contains(&Source::Lrclib)
+                    && spotify.as_ref().and_then(move_to).is_some();
+            if !alignable(lyrics) || !open {
+                break;
+            }
+            late.get_or_insert_with(|| tokio::time::Instant::now() + LINES_WAIT);
         }
         if improved && held.0 <= Quality::Lines {
             sooner(lyrics);
         }
     }
     match (best, failure) {
-        (Some((_, lyrics)), _) => Ok(Some(lyrics)),
+        (Some((_, lyrics)), _) => Ok(Some(
+            spotify
+                .filter(|_| alignable(&lyrics))
+                .and_then(|lines| align::aligned(&lyrics, &lines, lrclib.as_ref()))
+                .unwrap_or(lyrics),
+        )),
         (None, Some(error)) => Err(error),
         (None, None) => Ok(None),
     }
+}
+
+/// Whether `lyrics` are words timed one by one that Spotify's lines can put
+/// right: not Spotify's own, and not the listener's own file.
+fn alignable(lyrics: &Lyrics) -> bool {
+    lyrics.quality() == Quality::Karaoke
+        && !matches!(
+            lyrics.source,
+            Some(Source::Spotify | Source::LocalFile) | None
+        )
 }
 
 async fn fetch_from(
@@ -1190,6 +1262,28 @@ const QUICKEST_BEAT_MS: f32 = 120.0;
 const LAST_LINE_BEAT_MS: f32 = 320.0;
 /// The breath taken before the next line, in milliseconds.
 const BREATH_MS: u32 = 150;
+/// A word timed shorter than this is not sung that fast: its time is
+/// missing. It is held for its beats at the pace of the others instead,
+/// 180 ms or so a beat, as timed words last.
+const SHORTEST_SUNG_MS: u32 = 80;
+const HELD_BEAT_MS: f32 = 180.0;
+
+/// Holds each of `syllables` timed too short as long as it takes to say, up
+/// to the next one's start or, for the last, `next`, where the next line
+/// starts.
+fn hold_short_words(syllables: &mut [Syllable], next: Option<u32>) {
+    for nth in 0..syllables.len() {
+        let after = syllables.get(nth + 1).map(|s| s.start_ms).or(next);
+        let syllable = &mut syllables[nth];
+        let length = syllable.end_ms.saturating_sub(syllable.start_ms);
+        if length >= SHORTEST_SUNG_MS || syllable.text.trim().is_empty() {
+            continue;
+        }
+        let said = syllable.start_ms + (beats(&syllable.text).max(1.0) * HELD_BEAT_MS) as u32;
+        let end = after.map_or(said, |after| said.min(after));
+        syllable.end_ms = syllable.end_ms.max(end);
+    }
+}
 
 /// Whether `c` is of a script written without spaces between words, kana
 /// and Chinese characters, where each character is a word of its own to
@@ -1609,6 +1703,57 @@ mod tests {
 
     /// Lines the source timed word by word, lyrics without timing and lines
     /// without words are left as they came.
+    /// lrc.red ends a third of its lines with a word 20 ms long, and NetEase
+    /// times some words without length, so they lit up at once. They last
+    /// as long as they take to say, up to what comes next.
+    #[test]
+    fn words_timed_too_short_are_held_as_long_as_they_take_to_say() {
+        let line = |syllables: &[(u32, u32, &str)]| {
+            let syllables = syllables
+                .iter()
+                .map(|&(start_ms, end_ms, text)| Syllable {
+                    start_ms,
+                    end_ms,
+                    text: text.into(),
+                })
+                .collect();
+            Line::sung(None, None, syllables, Vec::new(), false).unwrap()
+        };
+        let lyrics = Lyrics::timed(
+            vec![
+                line(&[
+                    (1_000, 1_200, "I "),
+                    (1_200, 1_400, "know "),
+                    (1_400, 1_420, "why"),
+                ]),
+                line(&[(1_500, 1_700, "Go")]),
+                line(&[(3_000, 3_000, "Wait "), (3_300, 3_320, "now")]),
+            ],
+            Source::LrcRed,
+        )
+        .unwrap()
+        .with_short_words_held();
+        let ends = |nth: usize| -> Vec<u32> {
+            let line: &Line = &lyrics.lines[nth];
+            line.syllables.iter().map(|s| s.end_ms).collect()
+        };
+        // Up to the next line at most.
+        assert_eq!(ends(0), [1_200, 1_400, 1_500]);
+        assert_eq!(lyrics.lines[0].end_ms, Some(1_500));
+        assert_eq!(ends(1), [1_700]);
+        // Up to the next word, and as long as said where nothing follows.
+        let said = |at: u32, word: &str| at + (beats(word) * HELD_BEAT_MS) as u32;
+        assert_eq!(ends(2), [said(3_000, "Wait "), said(3_300, "now")]);
+        assert!(said(3_000, "Wait ") < 3_300);
+        // Words that start together are left as they are.
+        let together = Lyrics::timed(
+            vec![line(&[(1_000, 1_000, "Uh "), (1_000, 1_300, "huh")])],
+            Source::NetEase,
+        )
+        .unwrap();
+        assert_eq!(together.clone().with_short_words_held(), together);
+    }
+
     #[test]
     fn only_lines_timed_whole_are_estimated() {
         let timed = Line::sung(
@@ -2353,6 +2498,48 @@ mod tests {
             [Some(Source::Spotify)],
             "plain words are not shown first"
         );
+    }
+
+    /// Words timed one by one show at once and are put in step with the
+    /// recording when Spotify's lines come in, within reason.
+    #[tokio::test(start_paused = true)]
+    async fn timed_words_are_checked_against_spotifys_lines() {
+        let words = |late: u32| {
+            let lines = (0..8).map(|nth| sung(nth * 4_000 + 1_090 + late, 1, "every word"));
+            Lyrics::timed(lines.collect(), Source::LrcRed).unwrap()
+        };
+        let lines = || {
+            let lines = (0..8).map(|nth| Line::at(Some(nth * 4_000 + 1_000), "every word"));
+            Lyrics::timed(lines.collect(), Source::Spotify)
+        };
+        let timed = || Candidate::new(Source::LrcRed, async move { Ok(Some(words(600))) });
+        let mut shown = Vec::new();
+        let spotify = Candidate::new(Source::Spotify, async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(lines())
+        });
+        let found = best_of(vec![timed(), spotify], |lyrics| shown.push(lyrics.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown, [words(600)]);
+        assert_eq!(found, words(0));
+        // LRCLIB's lines are waited for too, and may confirm the words.
+        for (late, right) in [(600, words(600)), (0, words(0))] {
+            let spotify = Candidate::new(Source::Spotify, async { Ok(lines()) });
+            let lrclib = Candidate::new(Source::Lrclib, async move {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                let lines =
+                    (0..8).map(|nth| Line::at(Some(nth * 4_000 + 1_000 + late), "every word"));
+                Ok(Lyrics::timed(lines.collect(), Source::Lrclib))
+            });
+            let found = best(vec![timed(), spotify, lrclib]).await.unwrap().unwrap();
+            assert_eq!(found, right);
+        }
+        // Without an answer from Spotify they stay as they are.
+        let never = Candidate::new(Source::Spotify, std::future::pending());
+        let found = best(vec![timed(), never]).await.unwrap().unwrap();
+        assert_eq!(found, words(600));
     }
 
     #[tokio::test]

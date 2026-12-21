@@ -209,6 +209,10 @@ impl AppDirs {
         self.cache.join("skin-previews")
     }
 
+    pub fn ratings_cache_dir(&self) -> PathBuf {
+        self.cache.join("ratings")
+    }
+
     pub fn lyrics_cache_dir(&self) -> PathBuf {
         self.cache.join("lyrics")
     }

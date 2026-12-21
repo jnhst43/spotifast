@@ -801,6 +801,7 @@ pub fn populate(app: &mut App) {
             is_playing: true,
             item: Some(PlayableItem::Track(tracks[0].clone())),
             currently_playing_type: Some("track".into()),
+            taken_at: None,
         },
         received_at: Instant::now(),
     });
@@ -4768,15 +4769,19 @@ mod tests {
         let shows = |text: &str| texts.iter().any(|(shown, _)| shown.contains(text));
         assert!(shows("76"), "{texts:?}");
         assert!(shows("Metacritic"));
-        assert!(shows("★ 3.7"));
-        assert!(shows("MusicBrainz · 6 ratings"));
-        assert!(shows("Pitchfork 5.4/10"));
-        let click = |texts: &[(String, egui::Rect)], label: &str| {
-            let at = texts
-                .iter()
-                .find(|(text, _)| text == label)
-                .map(|(_, rect)| rect.center())
-                .unwrap_or_else(|| panic!("{label} among {texts:?}"));
+        assert!(shows("3.7"));
+        assert!(shows("MusicBrainz"));
+        assert!(shows("6 ratings"));
+        assert!(shows("5.4") && shows("Pitchfork"));
+        assert!(!shows("5.4/10"), "Pitchfork has a tile of its own");
+        assert!(shows("NME 4/5"));
+        assert!(
+            !shows("Album of the Year"),
+            "the sites are named by their logos"
+        );
+        let click = |site: crate::ui::ratings::Site| {
+            let button = ctx.read_response(site.id()).expect("the site's button");
+            let at = button.rect.center();
             vec![
                 egui::Event::PointerMoved(at),
                 egui::Event::PointerButton {
@@ -4794,7 +4799,12 @@ mod tests {
             ]
         };
         app.actions.clear();
-        view_frame(&ctx, &mut app, click(&texts, "Album of the Year"), page);
+        view_frame(
+            &ctx,
+            &mut app,
+            click(crate::ui::ratings::Site::AlbumOfTheYear),
+            page,
+        );
         assert!(
             app.actions.iter().any(|action| matches!(
                 action,
@@ -4813,10 +4823,17 @@ mod tests {
             "spotify:album:alb0".into(),
             crate::app::RatingsRead::Answered(std::sync::Arc::new(known)),
         );
+        // Twice, as the button's place is read a frame late.
+        view_frame(&ctx, &mut app, vec![], page);
         let texts = view_frame(&ctx, &mut app, vec![], page);
         assert!(!texts.iter().any(|(text, _)| text == "Metacritic"));
         app.actions.clear();
-        view_frame(&ctx, &mut app, click(&texts, "Rate Your Music"), page);
+        view_frame(
+            &ctx,
+            &mut app,
+            click(crate::ui::ratings::Site::RateYourMusic),
+            page,
+        );
         assert!(
             app.actions.iter().any(|action| matches!(
                 action,
@@ -4830,45 +4847,50 @@ mod tests {
     }
 
     /// An album is looked up once while the look stands or has answered,
-    /// and again on a visit a minute after a look that failed. A page whose
-    /// album is no Spotify album, or a computer that is offline, asks
-    /// nothing.
+    /// and again half a minute after a look that failed, keeping what that
+    /// one found. A page whose album is no Spotify album, or a computer that
+    /// is offline, asks nothing.
     #[test]
     fn album_ratings_are_looked_up_once_and_after_a_failure() {
+        use crate::app::RatingsRead;
         let (_ctx, mut app) = accessible_app("album-ratings-reads");
         app.network_reachable = true;
+        let wanted = |uri: &str| crate::ratings::Wanted {
+            uri: uri.into(),
+            ..Default::default()
+        };
         let uri = "spotify:album:6akEvsycLGftJxYudPjmqK";
-        app.request_album_ratings(uri);
+        let nothing = std::sync::Arc::new(crate::ratings::AlbumRatings::default());
+        for _ in 0..2 {
+            app.request_album_ratings(wanted(uri));
+            assert_eq!(
+                app.album_ratings.get(uri),
+                Some(&RatingsRead::Asked(nothing.clone()))
+            );
+        }
+        let some = std::sync::Arc::new(crate::ratings::AlbumRatings {
+            metacritic: Some(80),
+            ..Default::default()
+        });
+        let failed = RatingsRead::Failed(std::time::Instant::now(), some.clone());
+        app.album_ratings.insert(uri.into(), failed.clone());
+        app.request_album_ratings(wanted(uri));
         assert_eq!(
             app.album_ratings.get(uri),
-            Some(&crate::app::RatingsRead::Asked)
-        );
-        app.request_album_ratings(uri);
-        assert_eq!(
-            app.album_ratings.get(uri),
-            Some(&crate::app::RatingsRead::Asked)
-        );
-        let failed = std::time::Instant::now();
-        app.album_ratings
-            .insert(uri.into(), crate::app::RatingsRead::Failed(failed));
-        app.request_album_ratings(uri);
-        assert_eq!(
-            app.album_ratings.get(uri),
-            Some(&crate::app::RatingsRead::Failed(failed)),
+            Some(&failed),
             "not again so soon"
         );
-        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(61);
+        assert_eq!(app.album_ratings(uri).unwrap().metacritic, Some(80));
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(31);
         app.album_ratings
-            .insert(uri.into(), crate::app::RatingsRead::Failed(long_ago));
-        app.request_album_ratings(uri);
-        assert_eq!(
-            app.album_ratings.get(uri),
-            Some(&crate::app::RatingsRead::Asked)
-        );
-        app.request_album_ratings("spotify:local:album");
+            .insert(uri.into(), RatingsRead::Failed(long_ago, some.clone()));
+        app.request_album_ratings(wanted(uri));
+        assert_eq!(app.album_ratings.get(uri), Some(&RatingsRead::Asked(some)));
+        assert!(app.album_ratings_coming(uri));
+        app.request_album_ratings(wanted("spotify:local:album"));
         assert_eq!(app.album_ratings.get("spotify:local:album"), None);
         app.network_reachable = false;
-        app.request_album_ratings("spotify:album:2noRn2Aes5aoNVsU6iWThc");
+        app.request_album_ratings(wanted("spotify:album:2noRn2Aes5aoNVsU6iWThc"));
         assert_eq!(
             app.album_ratings
                 .get("spotify:album:2noRn2Aes5aoNVsU6iWThc"),
