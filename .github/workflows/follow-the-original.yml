@@ -73,9 +73,14 @@ jobs:
       - name: Version
         id: version
         if: steps.go.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python -m doctest packaging/fork-sync.py
-          echo "version=$(python packaging/fork-sync.py bump "$RUNNER_TEMP/upstream-Cargo.toml")" >> "$GITHUB_OUTPUT"
+          gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 200 \
+            --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/released.txt"
+          version=$(python packaging/fork-sync.py bump "$RUNNER_TEMP/upstream-Cargo.toml" "$RUNNER_TEMP/released.txt")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Rust
         if: steps.go.outputs.release == 'true'
@@ -120,9 +125,12 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           git add Cargo.toml Cargo.lock
-          git commit -m "Release $VERSION"
+          git diff --cached --quiet || git commit -m "Release $VERSION"
           git push origin HEAD:feature/karaoke-lyrics
+          # Named, or gh would take the original's repository, the upstream
+          # remote, for the one to publish in.
           gh release create "v$VERSION" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$(git rev-parse HEAD)" \
             --title "SpotiFast Karaoke $VERSION" \
             --notes-file "$RUNNER_TEMP/notes.md" \
