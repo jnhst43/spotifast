@@ -354,7 +354,9 @@ fn skin_part(
         theme::text(ui, title, theme::bold(18.0), palette.text);
     });
     ui.add_space(6.0);
-    add_contents(ui);
+    // The skins come in later and vary in number. In a scope of their own
+    // they leave the IDs of the rows below as they are.
+    ui.scope(add_contents);
     ui.add_space(14.0);
 }
 

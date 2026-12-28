@@ -5941,6 +5941,37 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// The list of skins comes from another thread. The switches below it
+    /// used to be other widgets once it was in, so a click or the keyboard's
+    /// focus on one was lost.
+    #[test]
+    fn the_skins_coming_in_leave_the_switches_below_them_alone() {
+        use egui::accesskit::Role;
+        let (ctx, mut app) = accessible_app("skins-coming-in");
+        app.open(Page::Settings);
+        app.demo_windows_controls = true;
+        let since = std::time::Instant::now();
+        while !app.winamp.choices_known() {
+            assert!(
+                since.elapsed() < std::time::Duration::from_secs(20),
+                "no skins listed"
+            );
+            accessible_frame(&ctx, &mut app, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for _ in 0..4 {
+            accessible_frame(&ctx, &mut app, vec![]);
+        }
+        let label = "Show the mini player in taskbar";
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let listed = accessible_node(&tree, label, Role::CheckBox);
+        assert!(!app.winamp.choices.is_empty(), "some come with the app");
+        app.winamp.choices.clear();
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        assert_eq!(accessible_node(&tree, label, Role::CheckBox), listed);
+        app.backend.shutdown();
+    }
+
     #[test]
     fn the_windows_taskbar_setting_keeps_its_choice_without_closing_settings() {
         use egui::accesskit::Role;
