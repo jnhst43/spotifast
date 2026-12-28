@@ -27,6 +27,7 @@ use crate::api::models::{
     Album, Artist, ArtistRef, BlendMember, Episode, ExternalIds, Image, Owner, Page, PlayableItem,
     Playlist, PlaylistItem, Show, Track, TrackCount, UserRef,
 };
+use crate::model::PlaylistCache;
 
 const IMAGE_HOST: &str = "https://i.scdn.co/image/";
 
@@ -813,18 +814,27 @@ fn duplicates_among(present: &[String], wanted: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The list's revision and every row's URI, read page by page from the
-/// same revision.
+/// The list's revision and every row's URI.
 async fn playlist_uris(session: &Session, id: &str) -> anyhow::Result<(Vec<u8>, Vec<String>)> {
+    let (revision, rows, _) = whole_list(session, id).await?;
+    Ok((revision, rows.iter().map(|row| row.id.to_uri()).collect()))
+}
+
+/// The list's revision, every row without song details, and how many rows
+/// Spotify counts, read page by page from the same revision.
+async fn whole_list(
+    session: &Session,
+    id: &str,
+) -> anyhow::Result<(Vec<u8>, Vec<SessionRow>, u32)> {
     const PAGE: u32 = 1000;
     let failed = |failure: Failure| match failure {
         Failure::Definitive(error) => anyhow::anyhow!("{error}"),
         Failure::Retry(error) => error,
     };
     let mut revision = None;
-    let mut uris = Vec::new();
+    let mut all = Vec::new();
     loop {
-        let from = uris.len() as u32;
+        let from = all.len() as u32;
         let list = window(session, id, from, PAGE).await.map_err(failed)?;
         match &revision {
             None => revision = Some(list.revision.clone()),
@@ -834,12 +844,12 @@ async fn playlist_uris(session: &Session, id: &str) -> anyhow::Result<(Vec<u8>, 
             ),
         }
         let page = rows(&list, from, PAGE);
-        uris.extend(page.iter().map(|row| row.id.to_uri()));
-        if scan_done(page.len(), uris.len(), total(&list))? {
-            break;
+        all.extend(page.iter().cloned());
+        let total = total(&list);
+        if scan_done(page.len(), all.len(), total)? {
+            return Ok((revision.unwrap_or_default(), all, total));
         }
     }
-    Ok((revision.unwrap_or_default(), uris))
 }
 
 /// Whether two playlist row URIs name the same item. Local files compare by
@@ -1038,6 +1048,82 @@ async fn rows_page(
     };
     let items = rows.iter().map(|row| item(row, &playables)).collect();
     Ok(page(items, total, offset, limit))
+}
+
+/// Song details one refresh reads anew at most. A list that shares less
+/// than that with its cache is paged as usual.
+const REFRESH_LIMIT: usize = 500;
+
+/// A changed playlist from its cached rows: the whole list as it stands
+/// now, a thousand rows a request, with the details the cache holds, and
+/// only the songs it lacks read anew. `None` when that would be too many.
+pub async fn refreshed(
+    session: &Session,
+    id: &str,
+    cached: Vec<PlaylistItem>,
+) -> anyhow::Result<Option<PlaylistCache>> {
+    const DETAILS: usize = 100;
+    let failed = |failure: Failure| match failure {
+        Failure::Definitive(error) => anyhow::anyhow!("{error}"),
+        Failure::Retry(error) => error,
+    };
+    let (revision, rows, total) = whole_list(session, id).await?;
+    anyhow::ensure!(
+        rows.len() as u32 == total,
+        "Spotify sent {} of {total} rows",
+        rows.len()
+    );
+    let held = cached.len();
+    let mut playables = known_details(cached);
+    let missing = missing_details(&rows, &playables);
+    if missing.len() > REFRESH_LIMIT {
+        return Ok(None);
+    }
+    for songs in missing.chunks(DETAILS) {
+        playables.extend(
+            metadata(session, songs.iter().copied())
+                .await
+                .map_err(failed)?,
+        );
+    }
+    log::info!(
+        "playlist {id} changed: {} rows from {held} cached ones, {} songs read anew",
+        rows.len(),
+        missing.len()
+    );
+    Ok(Some(PlaylistCache {
+        snapshot: snapshot(&revision),
+        total,
+        items: rows.iter().map(|row| item(row, &playables)).collect(),
+        next_offset: None,
+        appendable: false,
+    }))
+}
+
+/// The songs and episodes of cached rows, by URI.
+fn known_details(cached: Vec<PlaylistItem>) -> HashMap<String, PlayableItem> {
+    cached
+        .into_iter()
+        .filter_map(|row| row.item.or(row.track))
+        .map(|item| (item.uri().to_string(), item))
+        .collect()
+}
+
+/// The songs and episodes among `rows` that `known` has no details for,
+/// each once. A local file's row describes itself.
+fn missing_details<'a>(
+    rows: &'a [SessionRow],
+    known: &HashMap<String, PlayableItem>,
+) -> Vec<&'a SpotifyUri> {
+    let mut asked = BTreeSet::new();
+    rows.iter()
+        .map(|row| &row.id)
+        .filter(|uri| matches!(uri, SpotifyUri::Track { .. } | SpotifyUri::Episode { .. }))
+        .filter(|uri| {
+            let text = uri.to_uri();
+            !known.contains_key(&text) && asked.insert(text)
+        })
+        .collect()
 }
 
 /// A window Spotify cut short of the rows that remain is refused rather
@@ -3724,6 +3810,33 @@ mod tests {
             normalize_local_track_labels(&mut track);
             assert_eq!(track, unchanged);
         }
+    }
+
+    /// A song added to a long playlist costs that one song's details, not
+    /// the whole list's.
+    #[test]
+    fn a_changed_playlist_asks_only_for_songs_its_cache_lacks() {
+        let local = "spotify:local:Artist:Album:Title:120";
+        let before = [row(TRACK, "alice", 1), row(local, "alice", 2)];
+        let known = playables();
+        let cached: Vec<PlaylistItem> = before.iter().map(|row| item(row, &known)).collect();
+        let now = [
+            row(EPISODE, "bob", 3),
+            row(TRACK, "alice", 1),
+            row(EPISODE, "bob", 3),
+            row(local, "alice", 2),
+        ];
+        let mut details = known_details(cached);
+        let missing: Vec<String> = missing_details(&now, &details)
+            .iter()
+            .map(|uri| uri.to_uri())
+            .collect();
+        assert_eq!(missing, [EPISODE], "once, and no local file");
+        details.extend(known);
+        let rows: Vec<PlaylistItem> = now.iter().map(|row| item(row, &details)).collect();
+        assert!(rows.iter().all(|row| row.item.is_some()));
+        assert_eq!(rows[1].item.as_ref().map(PlayableItem::uri), Some(TRACK));
+        assert!(rows[3].is_local);
     }
 
     #[test]

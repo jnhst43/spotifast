@@ -949,6 +949,8 @@ pub struct App {
     pub home: HomeData,
     /// Local play history. See [`crate::history`].
     pub plays: crate::history::History,
+    /// The albums the user rated. See [`crate::my_ratings`].
+    pub my_ratings: crate::my_ratings::MyRatings,
     /// Writes settings, session and history off the UI thread.
     files: fastframe_file::Writer,
     /// Current track timing used to decide when a play counts.
@@ -1602,6 +1604,7 @@ impl App {
         // settings beside it until migration binds that password in the store.
         settings.proxy_password_legacy |= dirs.proxy_secret_file().try_exists().unwrap_or(true);
         let plays = crate::history::History::load(&dirs.history_file());
+        let my_ratings = crate::my_ratings::MyRatings::load(&dirs.album_ratings_file());
         let tap = crate::vis::AudioTap::new();
         let eq = crate::eq::shared();
         if let Ok(mut shared) = eq.lock() {
@@ -1839,6 +1842,7 @@ impl App {
             liked_recheck_at: None,
             home: HomeData::default(),
             plays,
+            my_ratings,
             files: fastframe_file::Writer::new(),
             listening: None,
             recents: crate::model::CursorList::default(),
@@ -9452,6 +9456,11 @@ impl App {
         }
     }
 
+    fn save_my_ratings(&mut self) {
+        self.my_ratings
+            .save(&self.files, &self.dirs.album_ratings_file());
+    }
+
     /// Whether [`App::request_album_ratings`] would ask now.
     pub fn album_ratings_due(&self, uri: &str) -> bool {
         let due = match self.album_ratings.get(uri) {
@@ -13442,10 +13451,27 @@ impl App {
                 Some(cache)
                     if cache.snapshot == snapshot_now
                         && confirmed_total.is_none_or(|total| cache.total == total) => {}
-                Some(_) => {
-                    // A revision alone cannot validate an inconsistent cache.
-                    // Let the live item request establish the rows and order.
-                    page.pending_cache = None;
+                Some(cache) => {
+                    // The playlist has changed since. Most of its rows have
+                    // not, so the cache is brought up to date rather than
+                    // paging a long list again (once, while live pages go
+                    // on). Until then it counts as not read, which keeps
+                    // the first live page from replacing it on disk.
+                    //
+                    // A revision alone cannot validate an inconsistent cache:
+                    // there the live items establish the rows and order.
+                    let changed = cache.snapshot != snapshot_now;
+                    let cache = page.pending_cache.take();
+                    if changed && page.cache_refreshed != Some(page.generation) {
+                        page.cache_refreshed = Some(page.generation);
+                        page.cache_checked = false;
+                        self.backend.send(Command::RefreshPlaylistCache {
+                            id: id.to_string(),
+                            generation: page.generation,
+                            rows: cache.map(|cache| cache.items).unwrap_or_default(),
+                            since: Instant::now(),
+                        });
+                    }
                     return;
                 }
                 None => return,
@@ -17470,6 +17496,67 @@ impl App {
             }
             Action::RequestPlayCounts(uri) => self.request_play_counts(&uri),
             Action::RequestAlbumRatings(album) => self.request_album_ratings(*album),
+            Action::RateAlbum { album, score } => {
+                let today = jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
+                self.my_ratings.rate(&album, score, &today);
+                self.save_my_ratings();
+            }
+            Action::RateOnAoty(album) => {
+                let Some(rating) = self.my_ratings.of(&album) else {
+                    return;
+                };
+                let score = rating.score;
+                let artist = album
+                    .artists
+                    .first()
+                    .map_or("", |artist| artist.name.as_str());
+                let page = crate::ratings::aoty_rating_link(
+                    self.album_ratings(&album.uri),
+                    rating,
+                    artist,
+                );
+                // Without the userscript in `contrib/aoty`, which reads the
+                // rating from the link, it can still be pasted.
+                ctx.copy_text(score.to_string());
+                self.toast(
+                    // Translators: {score} is the user's rating of an album,
+                    // out of 100. "Rate" is the button's name on the website
+                    // Album of the Year, which is in English.
+                    gettext(
+                        self.locale,
+                        "{score} copied. Click Rate on Album of the Year.",
+                    )
+                    .replace("{score}", &score.to_string()),
+                );
+                // A window of its own, which the userscript can close.
+                self.actions.push(Action::OpenWindow(page));
+                self.my_ratings.handed_over(&album);
+                self.save_my_ratings();
+            }
+            Action::ImportAlbumRatings(path) => {
+                let imported = crate::my_ratings::export_text(&path)
+                    .and_then(|text| self.my_ratings.import(&text));
+                match imported {
+                    Some(count) => {
+                        self.save_my_ratings();
+                        self.toast(
+                            ngettext(
+                                self.locale,
+                                // Translators: {count} is a number of album ratings
+                                // read from a file.
+                                "{count} album rating imported",
+                                "{count} album ratings imported",
+                                count as u32,
+                            )
+                            .replace("{count}", &count.to_string()),
+                        );
+                    }
+                    None => self.toast(gettext(
+                        self.locale,
+                        "That file holds no album ratings from Album of the Year",
+                    )),
+                }
+            }
             Action::SetPrereleaseSaved { uri, saved } => {
                 if self.local_ready {
                     for page in self.album_pages.values_mut() {
@@ -17496,6 +17583,13 @@ impl App {
                 // launcher used elsewhere in the app.
                 std::thread::spawn(move || {
                     if let Err(error) = crate::opener::open(&url) {
+                        log::warn!("unable to open {url}: {error}");
+                    }
+                });
+            }
+            Action::OpenWindow(url) => {
+                std::thread::spawn(move || {
+                    if let Err(error) = crate::opener::open_in_window(&url) {
                         log::warn!("unable to open {url}: {error}");
                     }
                 });
@@ -18392,6 +18486,7 @@ impl App {
                 Event::Suspending(ack) | Event::EndingSession(ack) => {
                     self.save_state();
                     self.plays.save(&self.files, &self.dirs.history_file());
+                    self.save_my_ratings();
                     // The system may stop for good after this: the writes
                     // reach the disk before it is told to go ahead, within
                     // the time the system is held for.
@@ -43296,6 +43391,125 @@ mod tests {
                 .as_ref()
                 .is_some_and(|pending| !pending.replacing)
         );
+    }
+
+    /// Adding one song used to read a long playlist again from the start,
+    /// minutes of paging before a sorted view was right.
+    #[test]
+    fn a_changed_playlist_is_brought_up_to_date_from_its_cache() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.user = Some(User {
+            id: "alice".into(),
+            ..Default::default()
+        });
+        let cache = |snapshot: &str, songs: usize| {
+            Some(PlaylistCache {
+                snapshot: snapshot.into(),
+                items: vec![cached_playlist_row("spotify:track:song"); songs],
+                total: songs as u32,
+                next_offset: None,
+                // Rows put together anew are not on disk yet.
+                appendable: snapshot == "old",
+            })
+        };
+        app.playlist_pages.insert(
+            "mix".into(),
+            PlaylistPage {
+                generation: 4,
+                playlist: Loadable::Loaded(Playlist {
+                    snapshot_id: Some("new".into()),
+                    items_count: Some(TrackCount { total: 401 }),
+                    ..Default::default()
+                }),
+                items: PagedList {
+                    loading: true,
+                    ..Default::default()
+                },
+                cache_requested: Some(4),
+                ..Default::default()
+            },
+        );
+        let live_page = |offset| ApiResponse::PlaylistItems {
+            id: "mix".into(),
+            offset,
+            generation: 4,
+            result: Ok(crate::api::models::Page {
+                items: vec![cached_playlist_row("spotify:track:song"); 50],
+                total: 401,
+                limit: PLAYLIST_PAGE_SIZE,
+                offset,
+                next: Some("next".into()),
+            }),
+        };
+
+        app.receive_playlist_cache("alice", "mix", 4, cache("old", 400));
+        assert_eq!(
+            app.backend.take_playlist_cache_refreshes(),
+            [("mix".into(), 4, 400)]
+        );
+        app.handle_api(live_page(0));
+        let page = &app.playlist_pages["mix"];
+        assert_eq!(page.items.items.len(), 50, "live pages go on meanwhile");
+        assert!(
+            page.cache_write_pending.is_none(),
+            "fifty rows must not replace the longer cache on disk"
+        );
+
+        app.receive_playlist_cache("alice", "mix", 4, cache("new", 401));
+        let page = &app.playlist_pages["mix"];
+        assert!(page.items.is_complete());
+        assert_eq!(page.items.items.len(), 401);
+        assert!(
+            page.cache_write_pending
+                .as_ref()
+                .is_some_and(|pending| pending.replacing && pending.snapshot == "new"),
+            "the disk holds the new list from here"
+        );
+        app.handle_api(live_page(50));
+        assert_eq!(
+            app.playlist_pages["mix"].items.items.len(),
+            401,
+            "a live page still on its way does not cut the list"
+        );
+    }
+
+    /// A list that keeps changing, or that the session cannot read, is paged
+    /// and saved as before.
+    #[test]
+    fn a_cache_is_brought_up_to_date_only_once() {
+        for answer in [None, Some("newer")] {
+            let mut app = headless_app();
+            app.backend.set_offline(true);
+            app.user = Some(User {
+                id: "alice".into(),
+                ..Default::default()
+            });
+            let cache = |snapshot: &str| PlaylistCache {
+                snapshot: snapshot.into(),
+                items: vec![cached_playlist_row("spotify:track:song"); 3],
+                total: 3,
+                next_offset: None,
+                appendable: true,
+            };
+            app.playlist_pages.insert(
+                "mix".into(),
+                PlaylistPage {
+                    playlist: Loadable::Loaded(Playlist {
+                        snapshot_id: Some("new".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            app.receive_playlist_cache("alice", "mix", 0, Some(cache("old")));
+            assert_eq!(app.backend.take_playlist_cache_refreshes().len(), 1);
+            app.receive_playlist_cache("alice", "mix", 0, answer.map(cache));
+            assert!(app.backend.take_playlist_cache_refreshes().is_empty());
+            let page = &app.playlist_pages["mix"];
+            assert!(page.items.items.is_empty());
+            assert!(page.cache_checked, "live rows are saved again");
+        }
     }
 
     #[test]

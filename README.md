@@ -7,11 +7,11 @@
 <p align="center"><strong>Spotify, native and fast.</strong><br>A lightweight music app for Linux, macOS, and Windows.</p>
 
 > **This fork** adds karaoke lyrics, Spotify Canvas videos, producer
-> credits, play counts and album ratings to Spotifast. Download it for
-> Windows from its [Releases](https://github.com/jnhst43/spotifast/releases)
-> page. It updates itself from this fork's releases only, never to the
-> original, which would drop those features. The links below lead to the
-> original Spotifast.
+> credits, play counts, critics' album ratings and your own to Spotifast.
+> Download it for Windows from its
+> [Releases](https://github.com/jnhst43/spotifast/releases) page. It updates
+> itself from this fork's releases only, never to the original, which would
+> drop those features. The links below lead to the original Spotifast.
 >
 > Every week, a GitHub workflow (`follow-the-original.yml`) takes in what
 > changed in the original, keeps the fork's version wherever both changed

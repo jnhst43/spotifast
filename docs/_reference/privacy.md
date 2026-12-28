@@ -93,7 +93,8 @@ Spotifast connects only to the services below.
 
   Album of the Year and Rate Your Music are never contacted by the app:
   their logos open the album's page there, or a search for it, in your
-  browser.
+  browser. The ratings you give albums stay on this computer, until you give
+  one on Album of the Year yourself.
 - **GitHub.** Once a day, Spotifast asks GitHub for the latest release. You
   can turn automatic checks off in Settings. Downloading an update, and the
   first opening of MilkDrop, also fetch files from GitHub. No Spotify data is

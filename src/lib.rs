@@ -40,6 +40,7 @@ pub mod made_for_you;
 pub mod milkdrop;
 pub mod model;
 pub mod motion;
+pub mod my_ratings;
 pub mod new_releases;
 pub mod notch;
 pub mod opener;

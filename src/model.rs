@@ -986,6 +986,9 @@ pub struct PlaylistPage {
     /// sure of on every frame, so one read per generation keeps a page whose
     /// songs never arrive from reading the disk, and logging, each frame.
     pub cache_requested: Option<u64>,
+    /// The generation whose outdated cache was handed over to be brought up
+    /// to date, which happens once.
+    pub cache_refreshed: Option<u64>,
     /// The Spotify offset through which this snapshot is saved on disk.
     pub cache_saved_through: Option<u32>,
     pub cache_saved_total: Option<u32>,
@@ -1533,6 +1536,17 @@ pub enum Action {
     /// Look up what critics and listeners made of the album with this URI,
     /// once, and again half a minute after a failed look.
     RequestAlbumRatings(Box<crate::ratings::Wanted>),
+    /// Rate an album out of 100, or take the rating back.
+    RateAlbum {
+        album: Box<Album>,
+        score: Option<u8>,
+    },
+    /// Open an album on Album of the Year to give it the user's rating there.
+    RateOnAoty(Box<Album>),
+    /// Open a web page in a browser window of its own.
+    OpenWindow(String),
+    /// Read in the ratings Album of the Year exported to this file.
+    ImportAlbumRatings(std::path::PathBuf),
     SetPrereleaseSaved {
         uri: String,
         saved: bool,

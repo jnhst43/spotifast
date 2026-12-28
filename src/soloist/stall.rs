@@ -66,8 +66,10 @@ impl Meter {
     /// nothing.
     pub fn read(&mut self, playing: bool, reading: Reading, step: Duration) -> Option<Silence> {
         let elsewhere = match reading {
+            // A pause or the gap between songs ends the count, but it does
+            // not say Soloist came back to the default output.
             _ if !playing => {
-                self.silence = Silence::default();
+                self.silence.lasted = Duration::ZERO;
                 return self.heard_once.then_some(self.silence);
             }
             Reading::Unknown => {
@@ -116,14 +118,20 @@ impl Stall {
     /// Whether to ask Soloist for its state now, given how long it has been
     /// silent.
     pub fn suspect(&mut self, silence: Option<Silence>, now: Instant) -> bool {
-        let silence = silence.unwrap_or_default();
+        let Some(silence) = silence else {
+            self.asked_at = None;
+            self.waiting = None;
+            return false;
+        };
         let limit = if silence.elsewhere {
             ELSEWHERE_LIMIT
         } else {
             QUIET_LIMIT
         };
         if silence.lasted < limit {
-            if silence.lasted.is_zero() {
+            // Only sound on the default output, not the next song, makes
+            // another try worth its interruption.
+            if silence.lasted.is_zero() && !silence.elsewhere {
                 self.moves = 0;
             }
             self.asked_at = None;
@@ -313,6 +321,18 @@ mod tests {
         }
         let later = start + Duration::from_secs(600);
         assert!(!stall.suspect(elsewhere(Duration::from_secs(600)), later));
+        // The next song on that output is not interrupted either, nor is it
+        // after a reading that failed.
+        let gap = Meter {
+            silence: elsewhere(STEP).unwrap(),
+            heard_once: true,
+        }
+        .read(false, Reading::Elsewhere, STEP);
+        assert_eq!(gap, elsewhere(Duration::ZERO));
+        for between in [gap, None] {
+            assert!(!stall.suspect(between, later));
+            assert!(!stall.suspect(elsewhere(ELSEWHERE_LIMIT), later));
+        }
         // Heard again, it is followed again.
         assert!(!stall.suspect(quiet(Duration::ZERO), later));
         assert!(stall.suspect(elsewhere(ELSEWHERE_LIMIT), later));

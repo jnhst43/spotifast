@@ -163,6 +163,61 @@ pub fn aoty_link(ratings: Option<&AlbumRatings>, artist: &str, title: &str) -> S
         })
 }
 
+/// Album of the Year's search for the album `title` by `artists`, `first` of
+/// them on Spotify. `ask` tells the userscript in `contrib/aoty` what to do
+/// with the album, which it finds by the names behind it. What follows the
+/// `#` is not sent to the site.
+fn aoty_search(artists: &str, first: &str, title: &str, ask: &str) -> String {
+    let title = crate::my_ratings::bare_title(title);
+    // One artist finds more than all of them, but not one the site knows by
+    // another name.
+    let same = |name: &str| name.to_lowercase() == first.to_lowercase();
+    let known = same(artists)
+        || artists
+            .split(" & ")
+            .any(|part| same(part) || part.split(", ").any(same));
+    format!(
+        "{}#{ask}&artist={}&title={}",
+        aoty_link(None, if known { first } else { artists }, title),
+        urlencoding::encode(artists),
+        urlencoding::encode(title),
+    )
+}
+
+/// Where the user gives an album their rating: its page on Album of the
+/// Year, or the search with the names the site knows it by.
+pub fn aoty_rating_link(
+    ratings: Option<&AlbumRatings>,
+    mine: &crate::my_ratings::Rating,
+    first_artist: &str,
+) -> String {
+    let ask = format!("spotifast-rating={}", mine.score);
+    match ratings.and_then(|ratings| ratings.aoty.as_ref()) {
+        Some(page) => format!("{page}#{ask}"),
+        None => aoty_search(&mine.artist, first_artist, &mine.title, &ask),
+    }
+}
+
+/// Where to read about an album: its page on Album of the Year, or the
+/// search, with the names of the user's own rating if there is one.
+pub fn aoty_open_link(
+    ratings: Option<&AlbumRatings>,
+    mine: Option<&crate::my_ratings::Rating>,
+    artists: &[crate::api::models::ArtistRef],
+    title: &str,
+) -> String {
+    if let Some(page) = ratings.and_then(|ratings| ratings.aoty.as_ref()) {
+        return page.clone();
+    }
+    let names: Vec<&str> = artists.iter().map(|artist| artist.name.as_str()).collect();
+    let first = names.first().copied().unwrap_or_default();
+    let (all, title) = match mine {
+        Some(mine) => (mine.artist.clone(), mine.title.as_str()),
+        None => (names.join(" & "), title),
+    };
+    aoty_search(&all, first, title, "spotifast-open")
+}
+
 /// The album's page on Rate Your Music, or its search for the album.
 pub fn rym_link(ratings: Option<&AlbumRatings>, artist: &str, title: &str) -> String {
     ratings
@@ -1168,6 +1223,73 @@ mod tests {
 | rev5Score =\n\
 }}\n\
 {{Other template|rev1=no}}";
+
+    /// A click on the site's logo names the album for the userscript, too.
+    #[test]
+    fn an_album_is_opened_by_its_names() {
+        let artist = |name: &str| crate::api::models::ArtistRef {
+            name: name.into(),
+            ..Default::default()
+        };
+        let both = [artist("Bladee"), artist("Ecco2k")];
+        assert_eq!(
+            aoty_open_link(None, None, &both, "Crest (feat. A)"),
+            "https://www.albumoftheyear.org/search/?q=Bladee%20Crest\
+             #spotifast-open&artist=Bladee%20%26%20Ecco2k&title=Crest"
+        );
+        let mine = crate::my_ratings::Rating {
+            artist: "Kanye West".into(),
+            title: "Yeezus".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            aoty_open_link(None, Some(&mine), &[artist("Ye")], "Yeezus"),
+            "https://www.albumoftheyear.org/search/?q=Kanye%20West%20Yeezus\
+             #spotifast-open&artist=Kanye%20West&title=Yeezus"
+        );
+        let known = AlbumRatings {
+            aoty: Some("https://www.albumoftheyear.org/album/1".into()),
+            ..AlbumRatings::default()
+        };
+        assert_eq!(
+            aoty_open_link(Some(&known), None, &both, "Crest"),
+            "https://www.albumoftheyear.org/album/1"
+        );
+    }
+
+    /// The site's own names find an album better than Spotify's.
+    #[test]
+    fn a_rating_is_taken_to_the_album_by_the_sites_names() {
+        let mine = |artist: &str, title: &str| crate::my_ratings::Rating {
+            artist: artist.into(),
+            title: title.into(),
+            score: 90,
+            ..Default::default()
+        };
+        assert_eq!(
+            aoty_rating_link(None, &mine("Bladee & Ecco2k", "Crest"), "Bladee"),
+            "https://www.albumoftheyear.org/search/?q=Bladee%20Crest\
+             #spotifast-rating=90&artist=Bladee%20%26%20Ecco2k&title=Crest"
+        );
+        assert_eq!(
+            aoty_rating_link(None, &mine("Kanye West", "Yeezus"), "Ye"),
+            "https://www.albumoftheyear.org/search/?q=Kanye%20West%20Yeezus\
+             #spotifast-rating=90&artist=Kanye%20West&title=Yeezus"
+        );
+        assert_eq!(
+            aoty_rating_link(None, &mine("Offset", "Misfits! (feat. OsamaSon)"), "Offset"),
+            "https://www.albumoftheyear.org/search/?q=Offset%20Misfits%21\
+             #spotifast-rating=90&artist=Offset&title=Misfits%21"
+        );
+        let known = AlbumRatings {
+            aoty: Some("https://www.albumoftheyear.org/album/1".into()),
+            ..AlbumRatings::default()
+        };
+        assert_eq!(
+            aoty_rating_link(Some(&known), &mine("Bladee", "Crest"), "Bladee"),
+            "https://www.albumoftheyear.org/album/1#spotifast-rating=90"
+        );
+    }
 
     #[test]
     fn the_ratings_table_reads_as_scores() {

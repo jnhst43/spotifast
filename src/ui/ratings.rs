@@ -1,6 +1,7 @@
 //! What critics and listeners made of an album, under its header: a tile for
-//! each average, the logos of Album of the Year and Rate Your Music, which
-//! open its pages there, and a line of single critics' scores.
+//! each average and for the user's own rating, the logos of Album of the Year
+//! and Rate Your Music, which open its pages there, and a line of single
+//! critics' scores.
 
 use egui::{Color32, Sense, vec2};
 
@@ -57,10 +58,21 @@ impl Site {
     }
 
     /// The album's page there, or its search for the album.
-    fn link(self, ratings: Option<&AlbumRatings>, artist: &str, title: &str) -> String {
+    fn link(
+        self,
+        ratings: Option<&AlbumRatings>,
+        mine: Option<&crate::my_ratings::Rating>,
+        album: &Album,
+    ) -> String {
         match self {
-            Self::AlbumOfTheYear => crate::ratings::aoty_link(ratings, artist, title),
-            Self::RateYourMusic => crate::ratings::rym_link(ratings, artist, title),
+            Self::AlbumOfTheYear => {
+                crate::ratings::aoty_open_link(ratings, mine, &album.artists, &album.name)
+            }
+            Self::RateYourMusic => {
+                let artist = album.artists.first();
+                let artist = artist.map_or("", |artist| artist.name.as_str());
+                crate::ratings::rym_link(ratings, artist, &album.name)
+            }
         }
     }
 
@@ -104,7 +116,11 @@ pub fn row(app: &mut App, ui: &mut egui::Ui, album: &Album) {
             }
             _ => {}
         }
+        let offered = my_rating(app, ui, album);
         for site in SITES {
+            if offered && matches!(site, Site::AlbumOfTheYear) {
+                continue;
+            }
             let hover = if site.known(ratings.as_ref()) {
                 // Translators: {site} is a music rating website, such as
                 // Album of the Year.
@@ -116,17 +132,249 @@ pub fn row(app: &mut App, ui: &mut egui::Ui, album: &Album) {
             }
             .replace("{site}", site.name());
             if logo_button(ui, &palette, site, &hover).clicked() {
-                app.actions.push(Action::OpenUrl(site.link(
-                    ratings.as_ref(),
-                    artist,
-                    &album.name,
-                )));
+                let link = site.link(ratings.as_ref(), app.my_ratings.of(album), album);
+                app.actions.push(Action::OpenUrl(link));
             }
         }
     });
     if let Some(ratings) = &ratings {
         critics_line(app, ui, ratings);
     }
+}
+
+/// The ID of the tile with the user's own rating.
+pub fn mine() -> egui::Id {
+    egui::Id::unique("my album rating")
+}
+
+/// The ID of the field the user's rating is typed into.
+pub fn my_field() -> egui::Id {
+    egui::Id::unique("my album rating field")
+}
+
+/// The ID of the button that takes the user's rating to Album of the Year.
+pub fn hand_over() -> egui::Id {
+    egui::Id::unique("rate on album of the year")
+}
+
+/// Exports of album ratings dropped on the window this frame.
+pub fn dropped_exports(ctx: &egui::Context) -> Vec<std::path::PathBuf> {
+    ctx.input(|input| {
+        input
+            .raw
+            .dropped_files
+            .iter()
+            .map(|file| file.path().to_path_buf())
+            .filter(|path| crate::my_ratings::is_export(path))
+            .collect()
+    })
+}
+
+/// What is typed: nothing, a rating, or something else.
+fn typed_score(text: &str) -> Result<Option<u8>, ()> {
+    match text.trim() {
+        "" => Ok(None),
+        text => text
+            .parse()
+            .ok()
+            .filter(|&score| score <= crate::my_ratings::MOST)
+            .map(Some)
+            .ok_or(()),
+    }
+}
+
+/// The user's own rating, which a click changes, and the button that takes a
+/// new one to Album of the Year. Answers whether that button shows.
+fn my_rating(app: &mut App, ui: &mut egui::Ui, album: &Album) -> bool {
+    let palette = app.palette;
+    let locale = app.locale;
+    let rating = app.my_ratings.of(album).cloned();
+    let name = gettext(locale, "Your rating");
+    let draft_id = mine().with(&album.uri);
+    if let Some(mut draft) = ui.data(|data| data.get_temp::<String>(draft_id)) {
+        let typed = typed_score(&draft);
+        let note = match typed {
+            Ok(_) => gettext(locale, "Enter saves"),
+            Err(()) => gettext(locale, "0 to 100 only"),
+        };
+        let field = score_field(
+            ui,
+            &palette,
+            locale,
+            &mut draft,
+            &name,
+            &note,
+            typed.is_err(),
+        );
+        let (enter, cancel) = ui.input(|input| {
+            (
+                input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::Escape),
+            )
+        });
+        let score = rating.as_ref().map(|rating| rating.score);
+        // Leaving the field keeps what was typed, as Enter does, but does
+        // not offer an unchanged rating again.
+        let left = field.lost_focus();
+        let done = left && !cancel;
+        match typed {
+            Ok(typed) if done && (enter || typed != score) => {
+                app.actions.push(Action::RateAlbum {
+                    album: Box::new(album.clone()),
+                    score: typed,
+                });
+            }
+            Err(()) if done && enter => {
+                field.request_focus();
+                ui.data_mut(|data| data.insert_temp(draft_id, draft));
+                return false;
+            }
+            _ => {}
+        }
+        ui.data_mut(|data| {
+            if left {
+                data.remove::<String>(draft_id);
+            } else {
+                data.insert_temp(draft_id, draft);
+            }
+        });
+        return false;
+    }
+    let (response, hover) = match &rating {
+        Some(rating) => {
+            let day = util::format_date(locale, &rating.date);
+            let score = rating.score.to_string();
+            (
+                tile(ui, &palette, &score, Some(rating.score), &name, &day),
+                gettext(locale, "Your rating, out of 100. Click to change it."),
+            )
+        }
+        None => (
+            tile(ui, &palette, "+", None, &name, &gettext(locale, "None yet")),
+            gettext(locale, "Rate this album, out of 100"),
+        ),
+    };
+    let response = ui
+        .interact(response.rect, mine(), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    theme::focus_ring(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hover.as_ref()));
+    if response.clicked() {
+        let draft = rating
+            .as_ref()
+            .map(|rating| rating.score.to_string())
+            .unwrap_or_default();
+        // Selected, so that typing replaces it.
+        let mut state = egui::text_edit::TextEditState::default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(draft.len()),
+            )));
+        state.store(ui.ctx(), my_field());
+        ui.data_mut(|data| data.insert_temp(draft_id, draft));
+        ui.memory_mut(|memory| memory.request_focus(my_field()));
+        ui.ctx().request_repaint();
+    }
+    response.on_hover_text(hover.as_ref());
+    let waiting = rating.is_some_and(|rating| rating.aoty != Some(rating.score));
+    if waiting && hand_over_button(ui, &palette, locale).clicked() {
+        app.actions
+            .push(Action::RateOnAoty(Box::new(album.clone())));
+    }
+    waiting
+}
+
+/// The tile of the user's rating while it is typed.
+fn score_field(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: Locale,
+    draft: &mut String,
+    name: &str,
+    note: &str,
+    wrong: bool,
+) -> egui::Response {
+    const FIELD: f32 = 46.0;
+    let lay = |text: &str, font, colour| ui.painter().layout_no_wrap(text.into(), font, colour);
+    let name = lay(name, theme::semibold(13.0), palette.text);
+    let note = lay(note, theme::regular(11.5), palette.secondary);
+    let inset = (HEIGHT - MARK) / 2.0;
+    let width = inset + FIELD + 10.0 + name.size().x.max(note.size().x) + 14.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::hover());
+    let mark = egui::Rect::from_min_size(rect.min + egui::Vec2::splat(inset), vec2(FIELD, MARK));
+    let edge = if wrong { UNFAVOURABLE } else { palette.accent };
+    ui.painter().rect_filled(rect, 10.0, palette.surface);
+    ui.painter().rect_stroke(
+        mark,
+        7.0,
+        egui::Stroke::new(1.5, edge),
+        egui::StrokeKind::Inside,
+    );
+    let left = mark.right() + 10.0;
+    let top = rect.center().y - (name.size().y + note.size().y) / 2.0;
+    let below = top + name.size().y;
+    ui.painter()
+        .galley(egui::pos2(left, top), name, palette.text);
+    ui.painter()
+        .galley(egui::pos2(left, below), note, palette.secondary);
+    let text = egui::Rect::from_center_size(mark.center(), vec2(FIELD - 8.0, 20.0));
+    let mut inside = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    super::widgets::text_edit(
+        &mut inside,
+        locale,
+        egui::TextEdit::singleline(draft)
+            .id(my_field())
+            .char_limit(3)
+            .font(theme::bold(15.0))
+            .align(egui::Align2::CENTER_CENTER)
+            .frame(egui::Frame::NONE)
+            .desired_width(text.width()),
+    )
+}
+
+/// The button that takes the user's rating to Album of the Year.
+fn hand_over_button(ui: &mut egui::Ui, palette: &Palette, locale: Locale) -> egui::Response {
+    // Translators: AOTY is short for the website Album of the Year.
+    let label = gettext(locale, "Rate on AOTY");
+    let text =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), theme::semibold(13.0), palette.on_accent);
+    let inset = (HEIGHT - LOGO) / 2.0;
+    let width = inset + LOGO + 9.0 + text.size().x + 17.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::hover());
+    let response = ui
+        .interact(rect, hand_over(), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.as_ref()));
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() {
+            palette.accent_hover
+        } else {
+            palette.accent
+        };
+        ui.painter().rect_filled(rect, HEIGHT / 2.0, fill);
+        let disc =
+            egui::Rect::from_min_size(rect.min + egui::Vec2::splat(inset), egui::Vec2::splat(LOGO));
+        Logo::AlbumOfTheYear
+            .image(Color32::WHITE, LOGO)
+            .paint_at(ui, disc);
+        let at = egui::pos2(disc.right() + 9.0, rect.center().y - text.size().y / 2.0);
+        ui.painter().galley(at, text, palette.on_accent);
+    }
+    theme::focus_ring(ui, &response);
+    response.on_hover_text(
+        gettext(
+            locale,
+            "Opens the album on Album of the Year, where you give it your rating",
+        )
+        .as_ref(),
+    )
 }
 
 /// A tile for each average and for Pitchfork's review: the critics' first,

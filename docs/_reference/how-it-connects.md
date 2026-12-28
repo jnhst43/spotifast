@@ -1020,8 +1020,11 @@ while the page is open.
 Album of the Year and Rate Your Music offer apps no way to read their scores
 and do not allow reading their pages by program, so Spotifast never contacts
 them: their logos open the album's page there, or a search for the album
-when Wikidata knows no page, in the browser. All three sources go through
-the proxy, like every other request.
+when Wikidata knows no page, in the browser. **Rate on AOTY** opens the same
+page with your rating at the end of the link, after a `#`, which browsers do
+not send to the site; the userscript in `contrib/aoty` reads it there. A link to
+Album of the Year's search names the album there in the same way. All three
+sources go through the proxy, like every other request.
 
 ## Proxy
 

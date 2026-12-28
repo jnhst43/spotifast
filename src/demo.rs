@@ -5193,7 +5193,7 @@ mod tests {
             app.actions.iter().any(|action| matches!(
                 action,
                 Action::OpenUrl(url)
-                    if url == "https://www.albumoftheyear.org/search/?q=Bonobo%20Fragments"
+                    if url == "https://www.albumoftheyear.org/search/?q=Bonobo%20Fragments#spotifast-open&artist=Bonobo&title=Fragments"
             )),
             "{:?}",
             app.actions
@@ -5227,6 +5227,100 @@ mod tests {
             "{:?}",
             app.actions
         );
+        app.backend.shutdown();
+    }
+
+    /// The user's own rating is typed on the album's page. A new or changed
+    /// one is offered to Album of the Year, where its page opens with the
+    /// rating in the link; one read from an export is there already.
+    #[test]
+    fn albums_are_rated_on_their_page_and_taken_to_album_of_the_year() {
+        use crate::ui::ratings::{hand_over, mine, my_field};
+        let (ctx, mut app) = accessible_app("my-album-ratings");
+        let page = |app: &mut App, ui: &mut egui::Ui| crate::ui::collection::album(app, ui, "alb0");
+        let click = |id: egui::Id| {
+            let at = ctx.read_response(id).expect("shown").rect.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(at), button(true), button(false)]
+        };
+        let key = |key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        // The clock stands still in these frames, so the actions are applied
+        // by hand.
+        let apply = |app: &mut App| {
+            let mut asked = Vec::new();
+            while let Some(action) = (!app.actions.is_empty()).then(|| app.actions.remove(0)) {
+                match action {
+                    Action::OpenWindow(url) => asked.push(url),
+                    action @ (Action::RateAlbum { .. } | Action::RateOnAoty(_)) => {
+                        app.apply(action, &ctx);
+                    }
+                    _ => {}
+                }
+            }
+            asked
+        };
+        let album = app.album_pages["alb0"].album.get().unwrap().clone();
+        app.my_ratings = crate::my_ratings::MyRatings::default();
+        let export = "Artist,Album,Year,Type,Rating,Date Rated\n\
+            Bonobo,Fragments,2022,LP,72,2026-04-16\n";
+        assert_eq!(app.my_ratings.import(export), Some(1));
+        view_frame(&ctx, &mut app, vec![], page);
+        let texts = view_frame(&ctx, &mut app, vec![], page);
+        let shows = |texts: &[(String, egui::Rect)], text: &str| {
+            texts.iter().any(|(shown, _)| shown.contains(text))
+        };
+        assert!(
+            shows(&texts, "72") && shows(&texts, "Your rating"),
+            "{texts:?}"
+        );
+        assert!(!shows(&texts, "Rate on AOTY"), "it is known there");
+
+        // Not a rating: it is said, and nothing is kept.
+        view_frame(&ctx, &mut app, click(mine()), page);
+        view_frame(&ctx, &mut app, vec![], page);
+        assert!(ctx.memory(|memory| memory.has_focus(my_field())));
+        view_frame(&ctx, &mut app, vec![egui::Event::Text("140".into())], page);
+        let texts = view_frame(&ctx, &mut app, vec![], page);
+        assert!(shows(&texts, "0 to 100 only"), "{texts:?}");
+        app.actions.clear();
+        view_frame(&ctx, &mut app, key(egui::Key::Escape), page);
+        apply(&mut app);
+        assert_eq!(app.my_ratings.of(&album).unwrap().score, 72);
+
+        view_frame(&ctx, &mut app, vec![], page);
+        view_frame(&ctx, &mut app, click(mine()), page);
+        view_frame(&ctx, &mut app, vec![], page);
+        // The old rating is selected: typing replaces it.
+        view_frame(&ctx, &mut app, vec![egui::Event::Text("78".into())], page);
+        view_frame(&ctx, &mut app, key(egui::Key::Enter), page);
+        apply(&mut app);
+        assert_eq!(app.my_ratings.of(&album).unwrap().score, 78);
+        view_frame(&ctx, &mut app, vec![], page);
+        let texts = view_frame(&ctx, &mut app, vec![], page);
+        assert!(shows(&texts, "78") && shows(&texts, "Rate on AOTY"));
+        view_frame(&ctx, &mut app, click(hand_over()), page);
+        assert_eq!(
+            apply(&mut app),
+            [
+                "https://www.albumoftheyear.org/search/?q=Bonobo%20Fragments\
+                #spotifast-rating=78&artist=Bonobo&title=Fragments"
+            ]
+        );
+        let texts = view_frame(&ctx, &mut app, vec![], page);
+        assert!(!shows(&texts, "Rate on AOTY"), "offered once");
         app.backend.shutdown();
     }
 

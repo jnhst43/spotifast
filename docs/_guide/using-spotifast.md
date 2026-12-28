@@ -910,6 +910,42 @@ search for it when its page is not known. Those two sites let no app read
 their scores, so the app never contacts them.
 [How it connects](/how-it-connects/#album-ratings) lists what is asked.
 
+### Your own ratings
+
+The tile **Your rating** holds the rating you give the album, from 0 to 100.
+Click it, type a number and press Enter; Escape leaves it as it was, and an
+empty field takes the rating back. Your ratings are kept on this computer.
+
+To bring the ratings you gave on Album of the Year, export them there as a CSV
+file and drop the file on Spotifast's window. They show on the albums whose
+title and artist match, and on their deluxe and remastered editions. Drop a newer export at any time: of a rating you
+changed in both places, the later one stays.
+
+When you give a rating or change one, the button **Rate on AOTY** takes the
+place of Album of the Year's logo. It opens the album there in your browser,
+on Windows in a window of its own, and copies the number; you give the rating yourself, as the site lets no app
+do it for you. Enter the rating again if you closed the page without doing so.
+
+With a userscript, that page shows only the album and its Rate button, the
+number already filled in:
+
+1. Install a userscript manager such as [Tampermonkey](https://www.tampermonkey.net/)
+   in your browser. Chrome also asks you to allow user scripts in the
+   extension's details.
+2. Add
+   [spotifast-rating.user.js](https://github.com/jnhst43/spotifast/blob/feature/karaoke-lyrics/contrib/aoty/spotifast-rating.user.js)
+   to it.
+3. Sign in to Album of the Year in that browser.
+
+Once the site shows your rating, the window closes by itself. The album opens
+in your default browser, so the script belongs in that one.
+
+If Album of the Year's page for an album is not known, its search opens
+instead. The script covers the search and goes on to the album by itself when
+it is the only result, or the only one by exactly that name; else choose it
+there, and the number goes along. It does the same when you click Album of the
+Year's logo without rating. The rating itself is only ever sent by your click.
+
 ## Discography
 
 An artist's discography can be narrowed to Albums, Singles & EPs, Compilations

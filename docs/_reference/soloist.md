@@ -427,6 +427,8 @@ connect: when Soloist has played for a second on an output that is no longer
 the default one, Spotifast seeks at once, and once more if that did not move
 the sound. It acts only once the meter has heard Soloist on the default output
 at least once, so a Soloist sent to another output on purpose is left there.
+After two seeks that did not move the sound, it waits until Soloist is heard
+on the default output again, and later songs play without interruption.
 Each seek is written to the log.
 
 Soloist reports a song's position from the moment it hands the song to its

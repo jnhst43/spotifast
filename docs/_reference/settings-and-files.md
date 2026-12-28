@@ -24,6 +24,7 @@ Spotifast follows each platform's conventions. On Linux:
 | Legacy proxy password | `~/.local/state/spotifast/proxy_password` | Removed after protected migration |
 | Last session | `~/.local/state/spotifast/session.json` | Yes |
 | Play history | `~/.local/state/spotifast/history.json` | Yes |
+| Your album ratings | `~/.local/state/spotifast/album-ratings.json` | Yes, you lose your ratings |
 | Audio cache | `~/.cache/spotifast/audio/` | Always |
 | Artwork cache | `~/.cache/spotifast/art/` | Always |
 | Lyrics cache | `~/.cache/spotifast/lyrics/` | Always |
@@ -172,6 +173,14 @@ The saved songs show while Spotify's answer is still on its way or
 was refused, for instance by a rate limit. You can play them, as a plain list
 of the songs shown. They cannot be moved or removed, and are not saved again,
 until Spotify confirms them.
+
+When the playlist has changed since, for example because you added a song on
+your phone, Spotifast brings the cache up to date instead of discarding it.
+The playback session sends the list as it stands now, a thousand rows a
+request, and Spotifast reads details only for songs the cache lacks. A sorted
+view of a long playlist is then complete within moments. Without a playback
+session, or with more than 500 new songs, the list loads page by page as usual.
+
 Successful playlist edits keep that loaded prefix and save it under Spotify's
 new snapshot after all pending writes have succeeded. Pending edits remain
 visible immediately, but are not saved as confirmed playlist rows. A failed

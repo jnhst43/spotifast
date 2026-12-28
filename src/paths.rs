@@ -161,6 +161,11 @@ impl AppDirs {
         self.state.join("history.json")
     }
 
+    /// The albums the user rated. See [`crate::my_ratings`].
+    pub fn album_ratings_file(&self) -> PathBuf {
+        self.state.join("album-ratings.json")
+    }
+
     pub fn shared_web_token_file(&self) -> PathBuf {
         self.state.join("shared_web_api_token.json")
     }

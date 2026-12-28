@@ -988,6 +988,16 @@ pub enum Command {
         id: String,
         generation: u64,
     },
+    /// Bring cached rows of a playlist that has changed since up to date
+    /// through the streaming session, reading only the songs they lack.
+    /// Answered like a cache read.
+    RefreshPlaylistCache {
+        id: String,
+        generation: u64,
+        rows: Vec<PlaylistItem>,
+        /// When it was first asked for: the session may still be connecting.
+        since: Instant,
+    },
     /// Remember a playlist prefix on disk under its snapshot.
     StorePlaylistCache {
         id: String,
@@ -1413,6 +1423,8 @@ pub struct Backend {
     #[cfg(test)]
     playlist_cache_loads: std::sync::Mutex<Vec<(String, u64)>>,
     #[cfg(test)]
+    playlist_cache_refreshes: std::sync::Mutex<Vec<(String, u64, usize)>>,
+    #[cfg(test)]
     home_cache_stores:
         std::sync::Mutex<Vec<crate::account_cache::Cache<crate::model::HomeSnapshot>>>,
     #[cfg(test)]
@@ -1524,6 +1536,8 @@ impl Backend {
             #[cfg(test)]
             playlist_cache_loads: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
+            playlist_cache_refreshes: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
             home_cache_stores: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             top_tracks_requests: std::sync::Mutex::new(Vec::new()),
@@ -1563,6 +1577,19 @@ impl Backend {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push((playlist_id.clone(), rows.clone()));
+        }
+        #[cfg(test)]
+        if let Command::RefreshPlaylistCache {
+            id,
+            generation,
+            rows,
+            ..
+        } = &command
+        {
+            self.playlist_cache_refreshes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((id.clone(), *generation, rows.len()));
         }
         #[cfg(test)]
         if let Command::LoadPlaylistCache { id, generation } = &command {
@@ -1750,6 +1777,16 @@ impl Backend {
         std::mem::take(
             &mut *self
                 .playlist_row_removals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_playlist_cache_refreshes(&self) -> Vec<(String, u64, usize)> {
+        std::mem::take(
+            &mut *self
+                .playlist_cache_refreshes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
@@ -3146,6 +3183,12 @@ impl Worker {
                 Command::LoadPlaylistCache { id, generation } => {
                     self.load_playlist_cache(id, generation)
                 }
+                Command::RefreshPlaylistCache {
+                    id,
+                    generation,
+                    rows,
+                    since,
+                } => self.refresh_playlist_cache(id, generation, rows, since),
                 Command::StorePlaylistCache {
                     id,
                     generation,
@@ -5443,6 +5486,60 @@ impl Worker {
                 });
             let _ = events.send(Event::PlaylistCache {
                 account_id,
+                id,
+                generation,
+                cache,
+            });
+            waker.wake();
+        });
+    }
+
+    /// Brings a changed playlist's cached rows up to date. The session is
+    /// often still connecting when the first page opens, so it gets a while.
+    fn refresh_playlist_cache(
+        &self,
+        id: String,
+        generation: u64,
+        rows: Vec<PlaylistItem>,
+        since: Instant,
+    ) {
+        const SESSION_WAIT: Duration = Duration::from_secs(20);
+        let Some(account) = self.api.account() else {
+            return;
+        };
+        let engine = self
+            .engine
+            .clone()
+            .filter(|engine| same_account(&engine.session().username(), Some(&account)));
+        if engine.is_none() && since.elapsed() < SESSION_WAIT {
+            let commands = self.commands.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let _ = commands.send(Command::RefreshPlaylistCache {
+                    id,
+                    generation,
+                    rows,
+                    since,
+                });
+            });
+            return;
+        }
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let mut cache = None;
+            if let Some(engine) = engine {
+                let read = session_reads::refreshed(engine.session(), &id, rows);
+                match tokio::time::timeout(SESSION_READ_TIMEOUT, read).await {
+                    Ok(Ok(refreshed)) => cache = refreshed,
+                    Ok(Err(error)) => {
+                        log::info!("could not bring playlist {id} up to date: {error}");
+                    }
+                    Err(_) => log::info!("bringing playlist {id} up to date took too long"),
+                }
+            }
+            let _ = events.send(Event::PlaylistCache {
+                account_id: account.as_str().to_string(),
                 id,
                 generation,
                 cache,
