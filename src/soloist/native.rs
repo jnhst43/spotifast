@@ -136,7 +136,7 @@ mod adapter {
             let step = now - std::mem::replace(&mut last, now);
             let pid = state.child.load(Ordering::Acquire);
             let playing = pid != 0
-                && state.sounding.load(Ordering::Acquire)
+                && state.audible.load(Ordering::Acquire)
                 && state.volume.load(Ordering::Relaxed) >= stall::LOWEST_VOLUME;
             // -1: no session of Soloist's on the default output, which plays
             // nothing there; -2: the meter could not be read.

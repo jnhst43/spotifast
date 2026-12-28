@@ -40,8 +40,8 @@ const API: &str = "https://lrclib.net/api";
 const OPEN_WORD: u32 = 1_000;
 /// Lyrics do not change; a cached answer is good for this long.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-/// A cached "Spotify has none" is good for this long: it may be wrong, and
-/// costs a look at LRCLIB every time.
+/// A cached "none" is good for this long. Spotify's may be wrong and costs a
+/// look at LRCLIB every time; LRCLIB's changes as people upload new songs.
 const NONE_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A candidate this far from the playing track's length is another
 /// recording, however well the names match.
@@ -763,7 +763,7 @@ async fn fetch_from(
     query: &Query,
 ) -> Result<Option<Lyrics>> {
     let cache_path = cache_dir.join(format!("{}.json", cache_key(query)));
-    if let Some(cached) = read_cache(&cache_path) {
+    if let Some(cached) = cached(&cache_path) {
         return Ok(cached);
     }
     let result = tokio::time::timeout(LOOKUP_TIMEOUT, lookup(http, api, query))
@@ -1155,7 +1155,10 @@ fn strip_featuring(text: &str) -> String {
         while let Some(found) = lower[from..].find(marker) {
             let start = from + found;
             let end = start + marker.len();
-            let before = lower[..start].trim_end_matches(['-', '(']).trim_end();
+            let before = lower[..start]
+                .trim_end()
+                .trim_end_matches(['-', '('])
+                .trim_end();
             let preceded = before.len() < start && !before.is_empty();
             let followed = lower[end..]
                 .strip_prefix('.')
@@ -1448,10 +1451,10 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
 // ---- LRC ------------------------------------------------------------------
 
 /// Parses `[mm:ss.xx]` lines. A line may open with several stamps when the
-/// same words repeat; tags such as `[ar:...]` carry no digits and are
-/// skipped. Enhanced LRC also times each word with an inline `<mm:ss.xx>`;
-/// those stamps are absolute, so they count only on a line sung once. The
-/// result is sorted by time.
+/// same words repeat, each copy starting where its stamp says; tags such as
+/// `[ar:...]` carry no digits and are skipped. Enhanced LRC also times each
+/// word with an inline `<mm:ss.xx>`; a line without a stamp of its own starts
+/// at its first word. The result is sorted by time.
 pub fn parse_lrc(text: &str) -> Vec<Line> {
     let mut lines = Vec::new();
     for raw in text.lines() {
@@ -1461,20 +1464,36 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
             times.push(stamp.0);
             rest = &rest[stamp.1..];
         }
-        if times.is_empty() {
-            continue;
-        }
         let body = rest.trim();
-        if let [at_ms] = times[..]
-            && let Some(words) = inline_words(body)
-            && let Some(line) = Line::sung(Some(at_ms), None, words, Vec::new(), false)
-        {
-            lines.push(line);
+        let words = inline_words(body, times.first().copied());
+        if times.is_empty() {
+            match words.first() {
+                Some(first) => times.push(first.start_ms),
+                None => continue,
+            }
+        }
+        if words.is_empty() {
+            let body = without_inline_stamps(body);
+            for at_ms in times {
+                lines.push(Line::at(Some(at_ms), body.clone()));
+            }
             continue;
         }
-        let body = without_inline_stamps(body);
-        for at_ms in times {
-            lines.push(Line::at(Some(at_ms), body.clone()));
+        for &at_ms in &times {
+            // A repeated line sings its words again from its own start. The
+            // stamps need not climb: `[01:10][00:10]` repeats a line
+            // earlier, and its words move earlier with it.
+            let shift = i64::from(at_ms) - i64::from(times[0]);
+            let moved = |ms: u32| (i64::from(ms) + shift).clamp(0, i64::from(u32::MAX)) as u32;
+            let words = words
+                .iter()
+                .map(|word| Syllable {
+                    start_ms: moved(word.start_ms),
+                    end_ms: moved(word.end_ms),
+                    text: word.text.clone(),
+                })
+                .collect();
+            lines.extend(Line::sung(Some(at_ms), None, words, Vec::new(), false));
         }
     }
     lines.sort_by_key(|line| line.at_ms);
@@ -1482,19 +1501,28 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
 }
 
 /// The words of an enhanced LRC line, each from its `<mm:ss.xx>` to the
-/// next; a stamp with no words after it ends the word before. `None` for a
-/// line that does not open with a stamp.
-fn inline_words(body: &str) -> Option<Vec<Syllable>> {
+/// next; a stamp with no words after it ends the word before. What the line
+/// holds before its first stamp is sung from the line's own start, `begin`.
+/// Empty for a line with no word stamps or no words.
+fn inline_words(body: &str, begin: Option<u32>) -> Vec<Syllable> {
     let mut stamps: Vec<(u32, &str)> = Vec::new();
-    let mut rest = body;
-    while !rest.is_empty() {
-        let (at_ms, length) = inline_stamp(rest)?;
+    let first = next_inline_stamp(body);
+    let (opening, mut rest) = body.split_at(first);
+    while let Some((at_ms, length)) = inline_stamp(rest) {
         rest = &rest[length..];
         let words_end = next_inline_stamp(rest);
         stamps.push((at_ms, &rest[..words_end]));
         rest = &rest[words_end..];
     }
-    let words: Vec<Syllable> = stamps
+    if let Some(&(at_ms, _)) = stamps.first()
+        && !opening.is_empty()
+    {
+        stamps.insert(0, (begin.unwrap_or(at_ms), opening));
+    }
+    if stamps.iter().all(|(_, text)| text.trim().is_empty()) {
+        return Vec::new();
+    }
+    stamps
         .iter()
         .enumerate()
         .filter(|(_, (_, text))| !text.is_empty())
@@ -1505,15 +1533,22 @@ fn inline_words(body: &str) -> Option<Vec<Syllable>> {
                 .map_or(start_ms.saturating_add(OPEN_WORD), |(next, _)| *next),
             text: (*text).to_string(),
         })
-        .collect();
-    (!words.is_empty()).then_some(words)
+        .collect()
 }
 
-/// Where the next inline stamp in `text` starts, or its end.
+/// Where the next inline stamp in `text` starts, or its end. A stamp ends at
+/// the next `>`, and only when no `<` comes first, so a `<` that never closes
+/// costs no scan of the whole rest of the line.
 fn next_inline_stamp(text: &str) -> usize {
     text.match_indices('<')
         .map(|(at, _)| at)
-        .find(|at| inline_stamp(&text[*at..]).is_some())
+        .find(|at| {
+            let after = &text[at + 1..];
+            after
+                .find(['<', '>'])
+                .is_some_and(|end| after[end..].starts_with('>'))
+                && inline_stamp(&text[*at..]).is_some()
+        })
         .unwrap_or(text.len())
 }
 
@@ -1538,7 +1573,7 @@ fn without_inline_stamps(text: &str) -> String {
 
 /// A `[mm:ss.xx]` timestamp at the head of `text`: its milliseconds and its
 /// length.
-fn leading_stamp(text: &str) -> Option<(u32, usize)> {
+pub(crate) fn leading_stamp(text: &str) -> Option<(u32, usize)> {
     stamp(text, '[', ']')
 }
 
@@ -1551,9 +1586,9 @@ fn inline_stamp(text: &str) -> Option<(u32, usize)> {
 /// milliseconds and its length.
 fn stamp(text: &str, open: char, close: char) -> Option<(u32, usize)> {
     let inner = text.strip_prefix(open)?;
-    let close = inner.find(close)?;
-    let stamp = &inner[..close];
-    let (minutes, seconds) = stamp.split_once(':')?;
+    let end = inner.find(close)?;
+    let body = &inner[..end];
+    let (minutes, seconds) = body.split_once(':')?;
     let (seconds, fraction) = match seconds.find(['.', ':']) {
         Some(dot) => (&seconds[..dot], Some(&seconds[dot + 1..])),
         None => (seconds, None),
@@ -1568,13 +1603,26 @@ fn stamp(text: &str, open: char, close: char) -> Option<(u32, usize)> {
         Some(_) => return None,
         None => 0,
     };
-    Some((minutes * 60_000 + seconds * 1_000 + fraction_ms, close + 2))
+    // A stamp that does not fit in milliseconds is not a stamp: the words
+    // around it are kept as text rather than panicking on the overflow.
+    let at_ms = minutes
+        .checked_mul(60_000)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(fraction_ms)?;
+    let len = end + open.len_utf8() + close.len_utf8();
+    Some((at_ms, len))
 }
 
 // ---- cache ------------------------------------------------------------------
 
+/// The shape of a cached answer. One written by another shape is read again,
+/// so a cache never serves lyrics the parser no longer makes.
+const CACHE_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct Cached {
+    #[serde(default)]
+    version: u32,
     found: Option<Lyrics>,
 }
 
@@ -1599,9 +1647,8 @@ fn read_cache(path: &PathBuf) -> Option<Option<Lyrics>> {
 
 fn read_cache_contents(path: &Path) -> Option<Option<Lyrics>> {
     let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<Cached>(&text)
-        .ok()
-        .map(|cached| cached.found)
+    let cached = serde_json::from_str::<Cached>(&text).ok()?;
+    (cached.version == CACHE_VERSION).then_some(cached.found)
 }
 
 fn write_cache(path: &Path, found: &Option<Lyrics>) {
@@ -1609,6 +1656,7 @@ fn write_cache(path: &Path, found: &Option<Lyrics>) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(text) = serde_json::to_string(&Cached {
+        version: CACHE_VERSION,
         found: found.clone(),
     }) {
         let _ = std::fs::write(path, text);
@@ -1938,6 +1986,53 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Someone may upload a new song's words the day after it came out, so
+    /// a miss is asked again after a week while found words keep a month.
+    #[tokio::test]
+    async fn a_miss_is_asked_again_after_a_week() {
+        let http = crate::http::plain_builder().no_proxy().build().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("spotifast-lyrics-week-{}", std::process::id()));
+        let path = root.join(format!("{}.json", cache_key(&outage_query())));
+        let eight_days = std::time::SystemTime::now() - Duration::from_secs(60 * 60 * 24 * 8);
+        let age = |path: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(eight_days))
+                .unwrap();
+        };
+
+        write_cache(&path, &from_text("[00:01.00] Kept"));
+        age(&path);
+        let (api, _server) = fake_server(Vec::<String>::new()).await;
+        let kept = fetch_from(&http, &api, &root, &outage_query()).await;
+        assert_eq!(kept.unwrap().unwrap().lines[0].text, "Kept");
+
+        write_cache(&path, &None);
+        let (api, _server) = fake_server(Vec::<String>::new()).await;
+        assert_eq!(
+            fetch_from(&http, &api, &root, &outage_query())
+                .await
+                .unwrap(),
+            None,
+            "a fresh miss needs no request"
+        );
+
+        age(&path);
+        let found = answer(r#"{"plainLyrics":"Uploaded since"}"#);
+        let (api, server) = fake_server(vec![found]).await;
+        let lyrics = fetch_from(&http, &api, &root, &outage_query())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lyrics.lines[0].text, "Uploaded since");
+        assert_eq!(server.await.unwrap(), ["/get"]);
+        assert_eq!(read_cache(&path), Some(Some(lyrics)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn a_long_retry_after_is_not_shortened_or_bypassed_by_search() {
         let http = crate::http::plain_builder().no_proxy().build().unwrap();
@@ -2016,6 +2111,19 @@ mod tests {
     }
 
     #[test]
+    fn a_featuring_after_a_dash_takes_the_dash_with_it() {
+        // Spotify writes some guests as "Title - feat. Guest". The space
+        // between the dash and the marker hid the dash from the trim, so the
+        // lookup asked LRCLIB for "Title -".
+        assert_eq!(clean_title("Song - feat. Someone"), "Song");
+        assert_eq!(clean_title("Song - ft. Someone"), "Song");
+        assert_eq!(clean_title("Song - featuring Someone"), "Song");
+        assert_eq!(clean_artist("Artist - feat. Guest"), "Artist");
+        // A dash that belongs to the title stays.
+        assert_eq!(clean_title("Hyphen - Ated feat. Someone"), "Hyphen - Ated");
+    }
+
+    #[test]
     fn artists_keep_their_first_name() {
         assert_eq!(clean_artist("TOOL;Tool"), "TOOL");
         assert_eq!(clean_artist("Artist feat. Guest"), "Artist");
@@ -2076,6 +2184,111 @@ mod tests {
         assert_eq!(lines[0].text, "Early");
         assert_eq!(lines[2].text, "Twice");
         assert_eq!(lines[3].text, "Twice");
+    }
+
+    #[test]
+    fn word_stamps_time_their_words_and_stay_out_of_them() {
+        let lines = parse_lrc(
+            "[00:18.89] <00:18.89>We're <00:19.25>no <00:19.53>strangers
+             <00:22.82>You <00:23.23>know
+             [00:30.00]Plain <00:30.40>line
+             ",
+        );
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["We're no strangers", "You know", "Plain line"]);
+        let times: Vec<u32> = lines.iter().filter_map(|line| line.at_ms).collect();
+        assert_eq!(times, vec![18_890, 22_820, 30_000]);
+        let words: Vec<(u32, &str)> = lines[0]
+            .syllables
+            .iter()
+            .map(|word| (word.start_ms, word.text.trim()))
+            .collect();
+        assert_eq!(
+            words,
+            [(18_890, "We're"), (19_250, "no"), (19_530, "strangers")]
+        );
+        // The word a line opens with takes the line's own time.
+        assert_eq!(lines[2].syllables[0].start_ms, 30_000);
+        assert_eq!(lines[2].syllables[0].text, "Plain ");
+    }
+
+    #[test]
+    fn a_repeated_line_sings_its_words_again_from_its_own_start() {
+        let lines = parse_lrc("[00:10][01:10]<00:10>one <00:11>two");
+        assert_eq!(lines.len(), 2);
+        let times =
+            |line: &Line| -> Vec<u32> { line.syllables.iter().map(|word| word.start_ms).collect() };
+        assert_eq!(times(&lines[0]), vec![10_000, 11_000]);
+        assert_eq!(times(&lines[1]), vec![70_000, 71_000]);
+        // Stamps may descend: the copy stamped earlier keeps its words with it.
+        let lines = parse_lrc("[01:10][00:10]<01:10>one <01:11>two");
+        assert_eq!(times(&lines[0]), vec![10_000, 11_000]);
+        assert_eq!(times(&lines[1]), vec![70_000, 71_000]);
+    }
+
+    #[test]
+    fn a_timed_line_with_no_words_keeps_its_note() {
+        let lines = parse_lrc("[00:10]<00:10>");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "");
+        assert!(lines[0].syllables.is_empty());
+        // Stamps with only room between them are the same line.
+        let lines = parse_lrc("[00:10] <00:10>  <00:11>");
+        assert_eq!(lines[0].text, "");
+        assert!(lines[0].syllables.is_empty());
+    }
+
+    #[test]
+    fn an_opener_that_never_closes_costs_one_pass() {
+        // A quadratic scan would spend minutes here; the parser stops each
+        // candidate at the next delimiter instead.
+        let text = format!("{}>", "<".repeat(50_000));
+        let lines = parse_lrc(&format!("[00:01]{text}"));
+        assert_eq!(lines[0].text, text);
+        assert!(lines[0].syllables.is_empty());
+    }
+
+    #[test]
+    fn a_stamp_past_the_millisecond_range_is_text() {
+        // 71583 minutes would be four billion milliseconds.
+        let lines = parse_lrc("[00:01]one <71583:00>two");
+        assert_eq!(lines[0].text, "one <71583:00>two");
+        assert!(lines[0].syllables.is_empty());
+        assert!(parse_lrc("[71583:00]Huge").is_empty());
+    }
+
+    #[test]
+    fn a_word_stamp_that_is_not_one_is_a_word() {
+        let lines = parse_lrc("[00:05.00]I <3 <00:05.50>you");
+        assert_eq!(lines[0].text, "I <3 you");
+        assert_eq!(lines[0].syllables.len(), 2);
+        assert_eq!(lines[0].syllables[0].text, "I <3 ");
+    }
+
+    #[test]
+    fn cache_entries_from_another_shape_are_read_again() {
+        let root =
+            std::env::temp_dir().join(format!("spotifast-lyrics-shape-{}", std::process::id()));
+        let path = root.join("old.json");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":0,"found":{"lines":[],"synced":false,"instrumental":false}}"#,
+        )
+        .unwrap();
+        assert!(read_cache_contents(&path).is_none());
+        // The same answer in the shape this build writes is taken.
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":{CACHE_VERSION},"found":{{"lines":[],"synced":false,"instrumental":false}}}}"#
+            ),
+        )
+        .unwrap();
+        assert!(read_cache_contents(&path).is_some());
+        write_cache(&path, &from_text("[00:01.00] A test line"));
+        assert!(read_cache_contents(&path).is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2232,9 +2445,10 @@ mod tests {
         assert_eq!(lines[0].syllables[2].end_ms, 3_000);
         assert_eq!(lines[0].end_ms, Some(3_000));
         assert_eq!(lines[1].syllables[0].end_ms, 4_000 + OPEN_WORD);
-        // Stamps are absolute, so a line sung twice keeps only its words.
+        // A line sung twice sings its words from each of its starts.
         assert_eq!(lines[2].text, "Twice over");
-        assert!(lines[2].syllables.is_empty());
+        assert_eq!(lines[2].syllables[1].start_ms, 5_500);
+        assert_eq!(lines[4].syllables[1].start_ms, 9_500);
         assert_eq!(lines[3].text, "Plain  words");
         assert_eq!(lines[4].at_ms, Some(9_000));
         assert_eq!(lines[4].text, "Twice over");
